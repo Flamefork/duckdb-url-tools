@@ -14,7 +14,7 @@ When a new DuckDB stable release comes out:
    tag in three places each: the `uses:` ref of the reusable workflow, and the
    `duckdb_version` and `ci_tools_version` inputs. All six carry the same tag,
    so a global search-and-replace of the old tag is the reliable way.
-   (`Sanitizer.yml` pins no version — it builds DuckDB from the submodule.)
+   (`Sanitizer.yml` pins no DuckDB version — it builds DuckDB from the submodule.)
 3. Pin the Python `duckdb` package to the same version in `pyproject.toml` and
    relock (`uv lock`). A built extension loads only into the exact version it
    was built for, so a bumped submodule with a stale package leaves the bench

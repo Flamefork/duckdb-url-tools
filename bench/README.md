@@ -40,7 +40,8 @@ uv run --frozen python bench/compare_results.py
 
 `compare_results.py` exits non-zero when a **single-threaded** `url_tools` case
 is slower than the baseline beyond `--tolerance-pct` (default 10%) and
-`--min-effect-ms` (default 1 ms).
+`--min-effect-ms` (default 1 ms). It also exits non-zero when baseline and latest
+share no single-threaded `url_tools` case — a run with nothing to gate is not a pass.
 
 Multi-threaded rows are shown but never gate: on a machine that is not idle they
 swing 18–36% run to run for the same binary (measured over five back-to-back

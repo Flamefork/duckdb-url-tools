@@ -19,7 +19,7 @@ A DuckDB extension that parses URLs and query strings.
 ### Prerequisites
 
 - [`uv`](https://docs.astral.sh/uv/) — controls the build and the Python tools.
-- A C++17 toolchain and CMake.
+- A C++20 toolchain and CMake.
 - [Ninja](https://ninja-build.org/) — the build uses the Ninja generator by default. Use `GEN=make` to use Make.
 - `ccache` (optional) — makes incremental builds faster.
 

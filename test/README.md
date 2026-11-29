@@ -4,12 +4,16 @@
 the primary test format for this extension. One `.test` file per function or
 related cluster of behavior.
 
-Run them from the repo root:
+Run them from the repo root. A test target runs whatever binary is already built,
+so build first:
 
 ```bash
-uv run make test          # release build
-uv run make test_debug    # debug build
+uv run make release && uv run make test       # release build
+uv run make debug && uv run make test_debug   # debug build
 ```
+
+`uv run make verify` is the full pre-PR gate: release and relassert builds, each
+followed by its SQLLogic run, then the formatting checks.
 
 Each SQLLogic file must start with `# group: [sql]` and `require url_tools`
 (add `require json` for cases that inspect the JSON results with json_*

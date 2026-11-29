@@ -18,19 +18,33 @@ test_relassert:
 	./build/relassert/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
 
 # Aggregate local pre-PR gate: build and run the SQLLogic suite twice — once against `release`,
-# once against the assert-enabled `relassert` build — then check formatting. Order matters: each
-# test target runs the binary the preceding build target just produced. The relassert leg is not
-# redundant coverage: D_ASSERT is compiled out of `release`, so DuckDB's internal contracts (vector
-# types, validity, string_t lifetimes) hold only there — a constant-vector violation shipped green
-# through this gate once already. `debug` would catch the same class at -O0 and an 8 GB build tree;
-# relassert keeps the asserts and the optimizer. Sanitizers stay in CI, where they belong.
+# once against the assert-enabled `relassert` build — then check formatting. The legs are recipe
+# steps rather than prerequisites because make runs prerequisites in an unspecified order (and in
+# parallel under -j), while each test leg must run the binary the build leg before it just produced.
+# The relassert leg is not redundant coverage: D_ASSERT is compiled out of `release`, so DuckDB's
+# internal contracts (vector types, validity, string_t lifetimes) hold only there — a
+# constant-vector violation shipped green through this gate once already. On this DuckDB line
+# FORCE_ASSERT also turns on ASan and UBSan by default, so relassert is the local sanitizer leg too.
+# `debug` would catch the same class at -O0 and an 8 GB build tree; relassert keeps the asserts and
+# the optimizer.
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
 .PHONY: verify
-verify: release test relassert test_relassert format-check format-check-python
+verify:
+	$(MAKE) release
+	$(MAKE) test
+	$(MAKE) relassert
+	$(MAKE) test_relassert
+	$(MAKE) format-check
+	$(MAKE) format-check-python
 
-# DuckDB's format-check only walks src/ and test/, so bench/ has no formatter behind it.
-# Same black settings as duckdb/scripts/format.py (declared in pyproject.toml), so the two
-# gates enforce one standard and never fight over the same file.
-.PHONY: format-check-python
+# DuckDB's format-check only walks src/ and test/, so the Python under bench/ and scripts/ has no
+# formatter behind it. Same black settings as duckdb/scripts/format.py (declared in pyproject.toml),
+# so the two gates enforce one standard and never fight over the same file.
+PYTHON_DIRS = bench scripts
+
+.PHONY: format-check-python format-python
 format-check-python:
-	uv run --frozen black --check bench
+	uv run --frozen black --check $(PYTHON_DIRS)
+
+format-python:
+	uv run --frozen black $(PYTHON_DIRS)
