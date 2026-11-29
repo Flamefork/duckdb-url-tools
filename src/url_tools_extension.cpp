@@ -547,7 +547,7 @@ static vector<idx_t> BindNamedArguments(const char *function_name, const vector<
 // ENUM. It is cast here, through the database's casts as DuckDB's own would be, and the argument is
 // replaced by the VARCHAR it names under its alias: left to DuckDB, the cast it inserts carries no
 // alias, and the re-bind of a serialized plan would read a named axis as the optional before it.
-static string BindValuesAxisName(ClientContext &context, unique_ptr<Expression> &argument, const ValuesAxis &axis) {
+static string BindValuesAxisArgument(ClientContext &context, unique_ptr<Expression> &argument, const ValuesAxis &axis) {
 	if (argument->HasParameter()) {
 		throw ParameterNotResolvedException();
 	}
@@ -578,7 +578,7 @@ static QueryValuesMode LookupQueryValuesMode(const string &name, const ValuesAxi
 
 static QueryValuesMode BindQueryValuesMode(ClientContext &context, unique_ptr<Expression> &argument,
                                            const ValuesAxis &axis) {
-	return LookupQueryValuesMode(BindValuesAxisName(context, argument, axis), axis);
+	return LookupQueryValuesMode(BindValuesAxisArgument(context, argument, axis), axis);
 }
 
 struct QueryValuesBindData : public FunctionData {
@@ -697,7 +697,7 @@ static unique_ptr<FunctionData> QueryParamBind(ClientContext &context, ScalarFun
 	if (filled_by[0] == DConstants::INVALID_INDEX) {
 		return make_uniq<QueryValuesBindData>(QueryValuesMode::LAST);
 	}
-	auto name = BindValuesAxisName(context, arguments[filled_by[0]], QUERY_PARAM_AXIS);
+	auto name = BindValuesAxisArgument(context, arguments[filled_by[0]], QUERY_PARAM_AXIS);
 	// 'all' is a legal mode on every map-returning function; a scalar result cannot carry a list, so
 	// name the function that hands one back rather than only listing what is allowed here.
 	if (name == "all") {
