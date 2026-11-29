@@ -1,0 +1,94 @@
+# name: test/sql/parallel_scan.test
+# description: every function answers the same on many threads as on one
+# group: [sql]
+
+require url_tools
+
+# DuckDB splits a table scan into tasks by row group, so a table of one row group runs every call on
+# one thread whatever `threads` says, and the TSan job of Sanitizer.yml would watch no concurrent call
+# at all. The default row group is 122880 rows, and that many rows cost a debug build tens of minutes;
+# a database attached with 2048-row groups (one vector each; an in-memory one ignores the option)
+# gives the scan a task per thread out of 8192 rows. The shared state on that path is the PSL index
+# (url_domain) and ada's static tables; IDN hosts and multi-label, wildcard and private public
+# suffixes walk it, junk, the empty string and NULL sit between them. The i-dependent pieces keep rows
+# distinct, so an answer written to the wrong row changes the result.
+statement ok
+ATTACH '__TEST_DIR__/parallel_scan.db' AS small_groups (ROW_GROUP_SIZE 2048);
+
+statement ok
+CREATE TABLE small_groups.inputs AS
+SELECT i,
+       replace([
+           'https://shop{i}.example.co.uk/p/{i}?utm_source=x&id={i}&id=2&flag#frag',
+           'https://кто{i}.рф/путь?ключ=%D0%B7%D0%BD%D0%B0%D1%87+{i}',
+           'https://alice{i}.github.io/x?a&b=&=1',
+           'http://a{i}.foo.ck:8080/?x={i}&x=',
+           'https://x{i}.公司.cn/?q={i}',
+           'https://user:pw@m.ozon.ru:443/a/b?x=1;y={i}#/cart?tab=2',
+           'mailto:a{i}@b',
+           'not a url %%% {i}',
+           '',
+           NULL,
+           'https://[::1]:8080/x?k=v&k={i}',
+           'https://xn--j1ail.xn--p1ai/?a=%FF%FE&%C3={i}',
+           '?=1&={i}&x',
+           'http://192.168.0.1/?ip={i}'
+       ][i % 14 + 1], '{i}', i::VARCHAR) AS u,
+       replace(['a=1|a=2|b={i}', '?x={i}|x=|flag', '', NULL][i % 4 + 1], '{i}', i::VARCHAR) AS q,
+       ['id', 'x', 'k', 'missing', '', NULL][i % 6 + 1] AS key
+FROM range(8192) t(i);
+
+query I
+SELECT count(DISTINCT row_group_id) >= 4 FROM pragma_storage_info('small_groups.inputs') WHERE column_name = 'u';
+----
+true
+
+statement ok
+CREATE TEMP MACRO answers(u, q, key) AS struct_pack(
+    components := url_components(u), components_all := url_components(u, 'all'),
+    scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
+    query := url_query(u), fragment := url_fragment(u), domain := url_domain(u),
+    param := query_param(u, key), param_first := query_param(u, key, 'first'),
+    params := query_params(u), params_last := query_params(u, 'last'),
+    loose := query_params_loose(u, query_values := 'first'),
+    from_string := query_params_from_string(q, '|')
+);
+
+# The answers have to say something: if an edit of the inputs collapsed a function to all-NULL (or
+# every map to empty), the comparison below would pass while comparing nothing. The calls are counted
+# one by one rather than through answers(): a debug build round-trips the struct of maps through
+# serialization chunk by chunk, which took this query alone from 3 s to 40 s under TSan. Keep the
+# list in step with the macro.
+query I
+SELECT bool_and(answered > 0 AND answered < total)
+FROM (
+    SELECT count(*) AS total, unnest([
+        count(url_components(u)), count(url_components(u, 'all')), count(url_scheme(u)),
+        count(url_host(u)), count(url_port(u)), count(url_path(u)), count(url_query(u)),
+        count(url_fragment(u)), count(url_domain(u)), count(query_param(u, key)),
+        count(query_param(u, key, 'first')),
+        count(*) FILTER (cardinality(query_params(u)) > 0),
+        count(*) FILTER (cardinality(query_params(u, 'last')) > 0),
+        count(*) FILTER (cardinality(query_params_loose(u, query_values := 'first')) > 0),
+        count(*) FILTER (cardinality(query_params_from_string(q, '|')) > 0)
+    ]) AS answered
+    FROM small_groups.inputs
+);
+----
+true
+
+# Answered first on one thread; the label then demands the same rows, hash for hash, on four. A row's
+# answers travel as one hash: a debug build round-trips every chunk an operator emits through
+# serialization, and whole structs of maps made that the bulk of the TSan job's time. The hash is of
+# the struct's text, not of the struct: hash() takes an empty map and a NULL one for the same value,
+# and that is exactly the difference between a junk query and a missing answer.
+foreach threads 1 4
+
+statement ok
+SET threads = ${threads};
+
+query II nosort answers
+SELECT i, hash(answers(u, q, key)::VARCHAR) FROM small_groups.inputs ORDER BY i;
+----
+
+endloop

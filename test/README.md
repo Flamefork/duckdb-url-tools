@@ -35,8 +35,9 @@ uv run --frozen test/property/url_tools_property.py
 ```
 
 `URL_TOOLS_PROPERTY_MAX_EXAMPLES` scales the example budget (default 300). The
-harness runs under sanitizers in CI (`.github/workflows/Sanitizer.yml`): a
-small budget on every push/PR, a deep sweep weekly.
+harness runs in CI (`.github/workflows/Sanitizer.yml`) both under sanitizers
+and against a plain release build: a small budget on every push, PR and manual
+run, a deep sweep weekly.
 
 ## Bound-plan round-trip (non-SQLLogic)
 

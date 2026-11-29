@@ -37,6 +37,21 @@ verify:
 	$(MAKE) format-check
 	$(MAKE) format-check-python
 
+# Valgrind sees what the sanitizer builds compile around: uninitialized reads in an optimized build
+# without instrumentation changing the layout. RelWithDebInfo keeps the optimizer and the frames.
+# Leaks are off for the same reason as ASAN_OPTIONS=detect_leaks=0 in CI: the DuckDB runtime is
+# noisy there. --error-exitcode makes any memcheck error fail the target, not just print.
+# jemalloc is off: on Linux DuckDB allocates its vectors and string heaps through it, and memcheck
+# tracks definedness only through the malloc it replaces, so an uninitialized read from a reused
+# result buffer would pass unseen. A target-specific append, not a recursive make: it reaches the
+# reldebug prerequisite without re-quoting the caller's flags, and EXT_RELEASE_FLAGS comes last on the
+# CMake line, so the OFF wins.
+.PHONY: memcheck
+memcheck: EXT_RELEASE_FLAGS += -DENABLE_JEMALLOC=OFF
+memcheck: reldebug
+	valgrind --tool=memcheck --track-origins=yes --leak-check=no --error-exitcode=99 \
+		./build/reldebug/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
+
 # DuckDB's format-check only walks src/ and test/, so the Python under bench/ and scripts/ has no
 # formatter behind it. Same black settings as duckdb/scripts/format.py (declared in pyproject.toml),
 # so the two gates enforce one standard and never fight over the same file.

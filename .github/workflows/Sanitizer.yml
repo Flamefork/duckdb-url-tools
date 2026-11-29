@@ -1,10 +1,11 @@
 #
-# Builds the extension with AddressSanitizer + UndefinedBehaviorSanitizer (both
-# default-on for a clang Debug build of DuckDB) and runs the SQLLogic suite plus
-# the hypothesis property/fuzz harness against that instrumented build. This is
-# the safety net for the vendored ada parser: url_tools feeds it arbitrary
+# The safety net for the vendored ada parser: url_tools feeds it arbitrary
 # untrusted input, and a memory bug there is invisible in a release build but
-# trapped here.
+# trapped here. The main job builds the extension with AddressSanitizer +
+# UndefinedBehaviorSanitizer (both default-on for a clang Debug build of DuckDB)
+# and runs the SQLLogic suite plus the hypothesis property/fuzz harness against
+# that instrumented build; the jobs after it each catch a class it cannot —
+# the release build's layout, uninitialized reads, data races — and say so.
 #
 name: Sanitizer
 
@@ -27,6 +28,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+env:
+  # The property harness's example budget, one for every job that runs it: push/PR runs a fast
+  # ~100-example sweep for quick feedback; the weekly `schedule` run cranks it up for a deep fuzz
+  # pass. Cost is linear in the example count.
+  URL_TOOLS_PROPERTY_MAX_EXAMPLES: ${{ github.event_name == 'schedule' && '2000' || '100' }}
+
 jobs:
   sanitizer:
     name: ASan + UBSan (linux_amd64)
@@ -34,7 +41,8 @@ jobs:
     env:
       # Standalone clang build: no vcpkg, no Docker, no external libraries
       # (ada and ankerl are vendored in third_party/; yyjson comes from DuckDB).
-      GEN: ninja
+      # Ninja is the Makefile's default generator, and DuckDB's CMake picks up the
+      # ccache the setup step installs, so neither is set here.
       CC: clang
       CXX: clang++
       # Leak detection is noisy against the DuckDB runtime; this job targets
@@ -43,7 +51,8 @@ jobs:
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           submodules: recursive
 
@@ -52,7 +61,8 @@ jobs:
           sudo apt-get update -y -qq
           sudo apt-get install -y -qq ninja-build clang
 
-      - name: Install uv
+      - &setup-uv
+        name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
 
       # Cache compiled objects across runs. DuckDB core is the bulk of the
@@ -67,21 +77,15 @@ jobs:
           max-size: 1G
 
       - name: Build (Debug = ASan + UBSan)
-        env:
-          EXT_FLAGS: -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-        run: make debug
+        run: uv run --frozen make debug
 
       - name: SQLLogic tests under sanitizers
-        run: make test_debug
+        run: uv run --frozen make test_debug
 
-      # Example budget is tiered: push/PR runs a fast ~100-example sweep for
-      # quick feedback; the weekly `schedule` run cranks it up for a deep fuzz
-      # pass. Cost is linear in the example count.
       - name: Property + fuzz harness under sanitizers
         env:
           URL_TOOLS_DUCKDB_BIN: build/debug/duckdb
           URL_TOOLS_EXTENSION: build/debug/extension/url_tools/url_tools.duckdb_extension
-          URL_TOOLS_PROPERTY_MAX_EXAMPLES: ${{ github.event_name == 'schedule' && '2000' || '100' }}
         run: uv run --frozen test/property/url_tools_property.py
 
       - name: WPT URL corpus against url_components
@@ -97,3 +101,107 @@ jobs:
         env:
           URL_TOOLS_PLAN_SERIALIZER: build/debug/tools/plan_serializer
         run: uv run --frozen test/plan/run_plan_roundtrip.py
+
+  # The property harness against an optimized, uninstrumented build: the optimizer lays out checks
+  # and buffers differently from the -O0 sanitizer build, so a totality break can surface in one and
+  # not the other. Cheap enough for every event. The plain release build (default toolchain, gcc) is
+  # where the harness looks by default, so it needs no paths.
+  release-fuzz:
+    name: Release fuzz (linux_amd64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - *checkout
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - *setup-uv
+
+      # Distinct key: release objects never match the instrumented objects of the other jobs
+      # (different compile flags), so the caches stay independent.
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: release-fuzz
+          max-size: 1G
+
+      - name: Build (Release)
+        run: uv run --frozen make release
+
+      - name: Property + fuzz harness (release)
+        run: uv run --frozen test/property/url_tools_property.py
+
+  # Valgrind memcheck over the whole SQLLogic suite on a RelWithDebInfo build (`make memcheck`):
+  # uninitialized reads in optimized code, which ASan does not detect and the -O0 build may not
+  # produce. Valgrind runs tens of times slower than native, so only weekly and on demand.
+  memcheck:
+    name: Valgrind Memcheck (linux_amd64)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    steps:
+      - *checkout
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq ninja-build valgrind
+
+      - *setup-uv
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: sanitizer-valgrind
+          max-size: 1G
+
+      - name: SQLLogic tests under Valgrind memcheck
+        run: uv run --frozen make memcheck
+
+  # Data races between the threads of one scan. url_tools' shared state is the PSL index and ada's
+  # static tables, read by every thread; test/sql/parallel_scan.test is what runs the functions on
+  # several threads at once. Races stay rare across pushes that do not touch that state, and a TSan
+  # debug build is slow, so only weekly and on demand.
+  thread-sanitizer:
+    name: TSan (linux_amd64)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      CC: clang
+      CXX: clang++
+      # ci-tools turns this into -DENABLE_THREAD_SANITIZER=1; DuckDB's CMake then drops ASan itself,
+      # since the two instrumentations cannot coexist.
+      THREADSAN: 1
+      # Report every race in one run instead of aborting on the first; TSan still exits non-zero.
+      # Suppressions are DuckDB's own TSan list, so they follow the submodule: without them a known
+      # jemalloc mutex race inside DuckDB fails most runs with no url_tools frame in the stack.
+      TSAN_OPTIONS: halt_on_error=0:suppressions=${{ github.workspace }}/duckdb/.sanitizer-thread-suppressions.txt
+
+    steps:
+      - *checkout
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y -qq
+          sudo apt-get install -y -qq ninja-build clang
+
+      - *setup-uv
+
+      # Distinct key: TSan instrumentation is part of the compile flags, so these objects can never
+      # be shared with the ASan job's cache.
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: sanitizer-tsan
+          max-size: 1G
+
+      - name: Build (Debug = TSan)
+        run: uv run --frozen make debug
+
+      # The SQLLogic suite only: the property harness checks totality, not races, and stays on the
+      # ASan and release jobs.
+      - name: SQLLogic tests under TSan
+        run: uv run --frozen make test_debug
