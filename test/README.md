@@ -61,19 +61,19 @@ run, a deep sweep weekly.
 uv run make plan_release
 ```
 
-Every optional argument in this surface is resolved by its **alias**
+An optional argument is identified by its **name**
 (`query_params_from_string(qs, query_values := 'last')` is not
 `query_params_from_string(qs, 'last')` — the first names the axis, the second
 gives a separator). Serializing a **bound** plan is the one thing that re-binds a
-function from arguments no caller wrote: DuckDB's deserializer re-runs the bind
-callback on the deserialized children. If a re-bind could not see aliases, that
-call would come back as a separator of `'last'` — a silently wrong answer with no
-error anywhere.
+function from arguments no caller wrote: DuckDB's deserializer re-runs both bind
+passes on the deserialized call. If the re-bind read an argument on another
+parameter than the first bind did, that call would come back as a separator of
+`'last'` — a silently wrong answer with no error anywhere.
 
-Aliases *do* survive (`Expression::Serialize` carries one per child), which is why
-the bind data needs no `Serialize`/`Deserialize` callbacks of its own. This harness
-is what holds that assumption up: if DuckDB ever stops carrying them, these cases
-fail instead of the extension quietly misreading its own arguments.
+The bind data needs no serialization of its own because both passes re-derive it
+from the arguments. This harness is what holds that up: named, reordered, left at
+the default or cast from an ENUM, each argument has to come back on the parameter
+it was bound to.
 
 No SQL statement serializes a bound plan — `PRAGMA enable_verification` round-trips
 the *parsed* statement and `PREPARE` keeps the bound plan in memory — so SQLLogic

@@ -2,24 +2,37 @@
 
 ## DuckDB version bump
 
+url_tools is built on DuckDB's C extension API v2, through its C++ wrapper
+`duckdb::cxx` (`docs/adr/0001-duckdb-c-api-v2.md`). v2 is unstable until DuckDB
+declares it stable: a build pins the exact DuckDB version it was built against
+(ABI `C_STRUCT_UNSTABLE` in the file footer), loads into no other version, and a
+new release may change the API.
+
 When a new DuckDB stable release comes out:
 
 1. Bump both submodules:
    - `duckdb` → the new release tag:
      `git -C duckdb fetch --tags && git -C duckdb checkout vX.Y.Z`
-   - `extension-ci-tools` → the branch matching that release:
-     `git -C extension-ci-tools fetch && git -C extension-ci-tools checkout vX.Y.Z`
+   - `extension-ci-tools` → the patch branch matching that release; it can
+     trail the DuckDB tag, so fall back to the newest patch branch that exists
+     (DuckDB `v1.5.6` pairs with `extension-ci-tools` `v1.5.6`). A new minor
+     line starts with only its freeze branch: DuckDB `v2.0.1` pairs with
+     `extension-ci-tools` `v2.0-cyanoptera` until a `v2.0.x` branch appears.
+     `git -C extension-ci-tools fetch && git -C extension-ci-tools checkout <branch>`
 2. Update every version pin in `.github/workflows/MainDistributionPipeline.yml`.
-   Both jobs (`duckdb-stable-build` and `code-quality-check`) pin the release
-   tag in three places each: the `uses:` ref of the reusable workflow, and the
-   `duckdb_version` and `ci_tools_version` inputs. All six carry the same tag,
-   so a global search-and-replace of the old tag is the reliable way.
-   (`Sanitizer.yml` pins no DuckDB version — it builds DuckDB from the submodule.)
+   Both jobs (`duckdb-stable-build` and `code-quality-check`) pin three places
+   each: the `uses:` ref of the reusable workflow (the ci-tools branch), and the
+   `duckdb_version` (the DuckDB tag) and `ci_tools_version` (the ci-tools
+   branch) inputs.
+   (`Sanitizer.yml` pins no DuckDB version — it builds DuckDB from the submodule.
+   `NextDuckDB.yml` needs no bump: it tracks DuckDB `main` on purpose.)
 3. Pin the Python `duckdb` package to the same version in `pyproject.toml` and
    relock (`uv lock`). A built extension loads only into the exact version it
    was built for, so a bumped submodule with a stale package leaves the bench
    harness — the one tool that drives DuckDB from Python — unable to load
-   `url_tools` at all.
+   `url_tools` at all. A local build of a tagged submodule takes the tag as its
+   version (`OVERRIDE_GIT_DESCRIBE` in the `Makefile`); on an untagged DuckDB
+   commit the build is versioned by hash and the package does not load it.
 4. Rebuild and run the full gate: `uv run make verify`.
 5. Run the property harness against the fresh build at its default budget —
    `verify` runs it at 100 examples only:
@@ -27,12 +40,18 @@ When a new DuckDB stable release comes out:
 6. Run the bench harness once (`uv run --frozen python bench/run_benchmarks.py
    --sizes 100k --runs 1 --filter host`): its correctness gate is what proves
    the new package and the new binary actually agree.
-7. If the build breaks: extensions link against DuckDB's internal C++ API,
-   which is not stable across releases. To find what changed, use DuckDB's
-   [release notes](https://github.com/duckdb/duckdb/releases), the history of
-   [core extension patches](https://github.com/duckdb/duckdb/commits/main/.github/patches/extensions),
-   and the git history of the relevant header in `duckdb/src/include/`.
-8. Commit the submodule bumps, the workflow edits and the `pyproject.toml` /
+7. If the build breaks: the C API v2 or its wrapper changed. A red
+   `NextDuckDB.yml` run usually names the change before the release. To find
+   what moved, diff `duckdb/tools/cpp/duckdb_cpp.hpp` and
+   `duckdb/src/include/duckdb_extension_v2.h` between the old and new tag, and
+   read DuckDB's [release notes](https://github.com/duckdb/duckdb/releases).
+8. After a minor-version bump, re-check the rules in `CLAUDE.md` that lean on
+   DuckDB's behaviour rather than on the API's types (the bind passes, function
+   flags, vector verification in the assert legs, the test runner's working
+   directory): a minor release can move that code with every gate green. Find
+   in the new `duckdb/` the code each rule rests on and confirm its reason still
+   holds.
+9. Commit the submodule bumps, the workflow edits and the `pyproject.toml` /
    `uv.lock` pin together, then push and confirm the distribution pipeline is
    green.
 

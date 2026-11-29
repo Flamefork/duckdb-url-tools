@@ -75,24 +75,3 @@ DuckDB submodule.
 - License file: `duckdb/LICENSE`
 
 Copyright 2018-2025 Stichting DuckDB Foundation.
-
-### yyjson
-
-- Upstream: https://github.com/ibireme/yyjson
-- Source in DuckDB: `duckdb/third_party/yyjson` (not vendored here; the extension
-  links yyjson symbols exported by DuckDB)
-- License: MIT
-- License file: `duckdb/third_party/yyjson/LICENSE`
-
-Copyright 2020 YaoYuan.
-
-### utf8proc
-
-- Upstream: https://github.com/JuliaStrings/utf8proc
-- Source in DuckDB: `duckdb/third_party/utf8proc` (the extension calls the
-  wrapper DuckDB exports)
-- License: MIT-style (utf8proc license)
-- License file: `duckdb/third_party/utf8proc/LICENSE.md`
-
-Copyright 2014-2021 Steven G. Johnson, Jiahao Chen, Peter Colberg, Tony Kelman,
-Scott P. Jones, and other contributors.

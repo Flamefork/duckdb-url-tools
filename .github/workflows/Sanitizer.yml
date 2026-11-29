@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Standalone clang build: no vcpkg, no Docker, no external libraries
-      # (ada and ankerl are vendored in third_party/; yyjson comes from DuckDB).
+      # (ada, ankerl and the Public Suffix List are vendored in third_party/).
       # Ninja is the Makefile's default generator, and DuckDB's CMake picks up the
       # ccache the setup step installs, so neither is set here.
       CC: clang
@@ -89,6 +89,7 @@ jobs:
       - name: Build (Debug = ASan + UBSan)
         run: uv run --frozen make debug EXT_DEBUG_FLAGS=-DENABLE_JEMALLOC=OFF
 
+      # test_debug switches on DuckDB's vector and chunk verification, a runtime setting since DuckDB 2.0.
       - name: SQLLogic tests under sanitizers
         run: uv run --frozen make test_debug
 
@@ -98,9 +99,9 @@ jobs:
       - name: WPT URL corpus against url_components
         run: uv run --frozen make wpt_debug
 
-      # Every optional argument is resolved by its alias, and a deserialized plan re-runs the bind
-      # on children no caller wrote. No SQL statement serializes a bound plan, so SQLLogic cannot
-      # reach that re-bind at all — duckdb's own plan_serializer is what does.
+      # A deserialized plan re-runs the bind, axis and named arguments included, on children no caller
+      # wrote. No SQL statement serializes a bound plan, so SQLLogic cannot reach that re-bind at
+      # all — duckdb's own plan_serializer is what does.
       - name: Bound-plan round-trip
         run: uv run --frozen make plan_debug
 
@@ -137,11 +138,12 @@ jobs:
         run: uv run --frozen make property_release
 
   # The SQLLogic suite on an assert-enabled build with DuckDB's vector size cut to 2 (`make vector_size_2`,
-  # as DuckDB's own CI does): two rows per chunk put a chunk boundary, a ListVector::Reserve growth and a
-  # constant or dictionary vector cut short under nearly every test row — paths a default-size chunk of
+  # as DuckDB's own CI does): two rows per chunk put a chunk boundary, a growth of the map's list child and
+  # a constant or dictionary vector cut short under nearly every test row — paths a default-size chunk of
   # test-sized input never reaches. FORCE_ASSERT keeps DuckDB's vector contracts checked and, on this
-  # DuckDB line, brings ASan and UBSan along. Runs on every event: the suite takes seconds even at this
-  # size, and with ccache warm the build recompiles only the extension.
+  # DuckDB line, brings ASan and UBSan along; test_vector_size_2 runs with vector verification. Runs on
+  # every event: the suite takes seconds even at this size, and with ccache warm the build recompiles only
+  # the extension.
   vector-size-2:
     name: Vector size 2 (linux_amd64)
     runs-on: ubuntu-latest

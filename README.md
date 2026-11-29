@@ -23,6 +23,8 @@ A DuckDB extension that parses URLs and query strings.
 - [Ninja](https://ninja-build.org/) — the build uses the Ninja generator by default. Use `GEN=make` to use Make.
 - `ccache` (optional) — makes incremental builds faster.
 
+The extension is built against DuckDB 2.0.1 on DuckDB's C extension API v2. That API is not stable yet, so the extension file loads only into DuckDB 2.0.1.
+
 ### Build and load (CLI)
 
 1. Build the release extension:
@@ -37,13 +39,15 @@ A DuckDB extension that parses URLs and query strings.
    ./build/release/duckdb
    ```
 
-To use a different DuckDB shell, start it with `-unsigned` and load the extension file:
+To use a different DuckDB 2.0.1 shell, start it with `-unsigned` and load the extension file:
 
 ```sql
 LOAD './build/release/extension/url_tools/url_tools.duckdb_extension';
 ```
 
 ### Python
+
+Use the `duckdb` package of the same version (`duckdb==2.0.1`):
 
 ```python
 import duckdb
@@ -93,6 +97,8 @@ SELECT query_params_from_string('a=1&b=2', query_values := 'last');   -- leaves 
 SELECT url_components('https://example.com/?id=1&id=2', query_values := 'all');
 ```
 
+DuckDB checks the names: an unknown name is an error, and after a named argument each later argument must be named too.
+
 The values decode with WHATWG form semantics: percent-escapes, and `+` as a space. A pair without `=` is a key with no value. So `?flag` and `?flag=` are the same pair, and both values are `NULL` — an empty value never becomes an empty string. The one empty string in the output is a map key (`?=1` → `{'': '1'}`): that key is present, and DuckDB does not permit a `NULL` map key. Percent-decoded bytes that are not valid UTF-8 become U+FFFD, so the output is always valid UTF-8.
 
 ```sql
@@ -111,15 +117,15 @@ SELECT CAST(query_params_from_string('utm_source=yandex&plus=a+b', query_values 
 
 Parse a URL:
 
-- [`url_components(text[, query_values])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
+- [`url_components(url[, query_values])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
 - [`url_scheme`, `url_host`, `url_port`, `url_path`, `url_query`, `url_fragment`](#component-accessors) — one component, without the struct.
-- [`url_domain(text)`](#url_domain) — the registrable domain (eTLD+1) of the URL's host, from a compiled-in Public Suffix List.
+- [`url_domain(url)`](#url_domain) — the registrable domain (eTLD+1) of the URL's host, from a compiled-in Public Suffix List.
 
 Extract query parameters:
 
-- [`query_params(text[, query_values])`](#query_params) — the decoded parameters of a URL as a `MAP`.
-- [`query_param(text, key[, query_values])`](#query_param) — the decoded value of one key as `VARCHAR`.
-- [`query_params_from_string(text[, sep[, query_values]])`](#query_params_from_string) — the parameters of a bare query string, with an optional custom pair separator.
+- [`query_params(url[, query_values])`](#query_params) — the decoded parameters of a URL as a `MAP`.
+- [`query_param(url, key[, query_values])`](#query_param) — the decoded value of one key as `VARCHAR`.
+- [`query_params_from_string(query[, sep[, query_values]])`](#query_params_from_string) — the parameters of a bare query string, with an optional custom pair separator.
 - [`query_params_loose(text[, query_values])`](#query_params_loose) — the parameters of a string that has them but is not a well-formed URL (an SPA fragment, a page title, a bare query string).
 
 The four functions that make parameters share the [`query_values` axis and the decoding rules](#query-parameter-semantics) above.
@@ -150,7 +156,7 @@ SELECT (url_components('https://example.com/?utm_source=duckdb', 'last')).query_
 
 ### Component accessors
 
-`url_scheme(text)`, `url_host(text)`, `url_path(text)`, `url_query(text)`, `url_fragment(text)` → `VARCHAR`, and `url_port(text)` → `USMALLINT`.
+`url_scheme(url)`, `url_host(url)`, `url_path(url)`, `url_query(url)`, `url_fragment(url)` → `VARCHAR`, and `url_port(url)` → `USMALLINT`.
 
 Each accessor returns one component of a URL. It does not build the struct and does not touch the query parameters. Use these functions when you read a single field.
 
@@ -298,7 +304,7 @@ The build makes these binaries in `./build/release`:
 uv run make verify
 ```
 
-`verify` is the pre-PR gate. It builds and runs the SQLLogic suite two times — one time against `release`, and one time against `relassert` (the same optimized build, with DuckDB's assertions compiled in) — runs the three harnesses below against `release`, and then does the format check. The second run is not redundant: `release` removes `D_ASSERT`, so only an assert build examines DuckDB's internal contracts (vector types, validity, `string_t` lifetimes). A warm run takes seconds; the first run pays for the extra build.
+`verify` is the pre-PR gate. It builds and runs the SQLLogic suite two times — one time against `release`, and one time against `relassert` (the same optimized build, with DuckDB's assertions compiled in, and with DuckDB's vector verification switched on) — runs the three harnesses below against `release`, and then does the format check. The second run is not redundant: `release` removes `D_ASSERT`, so only an assert build examines DuckDB's internal contracts (vector types, validity, string lifetimes). A warm run takes seconds; the first run pays for the extra build.
 
 > [!NOTE]
 > `make test` alone only runs the test binary that is already built. Without a `release` build before it, it tests a stale build.
@@ -313,7 +319,7 @@ uv run make plan_release       # bound-plan serialization round-trip
 
 Each target runs its harness against a build that already exists — a missing build stops make, naming the missing file; replace `release` with `debug` or `relassert` to test another build.
 
-The property harness fuzzes the totality contract ("junk gives `NULL` or an empty map, never an error"). The WPT corpus pins `url_components` to the browser-vendor conformance suite. The plan round trip protects the named-argument spelling, which requires that aliases survive a re-bind.
+The property harness fuzzes the totality contract ("junk gives `NULL` or an empty map, never an error"). The WPT corpus pins `url_components` to the browser-vendor conformance suite. The plan round trip protects the named-argument spelling and the axis through a re-bind of a serialized plan.
 
 ### Benchmarks
 

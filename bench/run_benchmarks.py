@@ -70,11 +70,11 @@ def gate_rows_sql(column: str, values: list[str]) -> str:
 
 
 # Correctness gate: before anything is timed, every target of every operation
-# must agree on the curated rows where the contracts overlap exactly. A silent
-# semantic divergence would otherwise turn the throughput comparison into a
-# comparison of different work.
-def run_gate(target_labels: set[str]) -> None:
-    for operation, spec in OPERATIONS.items():
+# about to be timed must agree on the curated rows where the contracts overlap
+# exactly. A silent semantic divergence would otherwise turn the throughput
+# comparison into a comparison of different work.
+def run_gate(operations: dict[str, dict], target_labels: set[str]) -> None:
+    for operation, spec in operations.items():
         targets = {label: expr for label, expr in spec["targets"].items() if label in target_labels}
         if len(targets) < 2:
             continue
@@ -176,7 +176,7 @@ def main() -> None:
 
     ensure_data({spec["input"] for spec in operations.values()}, sizes)
     bootstrap_extensions(target_labels)
-    run_gate(target_labels)
+    run_gate(operations, target_labels)
 
     results = []
     for operation, spec in operations.items():

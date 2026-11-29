@@ -1,33 +1,47 @@
-#define DUCKDB_EXTENSION_MAIN
-
-#include "url_tools_extension.hpp"
-#include "duckdb.hpp"
-#include "duckdb/common/exception.hpp"
-#include "duckdb/common/string_util.hpp"
-#include "duckdb/common/types.hpp"
-#include "duckdb/common/types/vector.hpp"
-#include "duckdb/execution/expression_executor.hpp"
-#include "duckdb/execution/expression_executor_state.hpp"
-#include "duckdb/function/scalar_function.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
+// url_tools reaches DuckDB only through the C extension API v2, by way of its C++ wrapper duckdb::cxx
+// (docs/adr/0001-duckdb-c-api-v2.md). This file holds the entrypoint, so it includes the entrypoint header;
+// that header also brings the C API's error codes, which a bind error has to name.
+#include "duckdb_cpp_extension.hpp"
 #include "ada.h"
 #include "psl_index.hpp"
-#include "utf8proc_wrapper.hpp"
 #include "ankerl/unordered_dense.h"
 
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <deque>
 #include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-
-namespace duckdb {
+#include <vector>
 
 namespace {
+
+using duckdb::cxx::Arena;
+using duckdb::cxx::Context;
+using duckdb::cxx::Exception;
+using duckdb::cxx::Extension;
+using duckdb::cxx::Factory;
+using duckdb::cxx::FunctionBindInput;
+using duckdb::cxx::FunctionFallibility;
+using duckdb::cxx::FunctionNullHandling;
+using duckdb::cxx::FunctionStability;
+using duckdb::cxx::idx_t;
+using duckdb::cxx::InvalidInputException;
+using duckdb::cxx::list_entry_t;
+using duckdb::cxx::LogicalType;
+using duckdb::cxx::LogicalTypeId;
+using duckdb::cxx::ScalarExecutor;
+using duckdb::cxx::ScalarFunction;
+using duckdb::cxx::ValidityMask;
+using duckdb::cxx::Value;
+using duckdb::cxx::varchar_t;
+using duckdb::cxx::Vector;
+using duckdb::cxx::VectorView;
+
+constexpr idx_t NO_INDEX = ~idx_t(0);
 
 // How the values of a repeated query key are reported. The axis selects the result type, so it
 // is resolved at bind time, never per row.
@@ -49,20 +63,23 @@ constexpr QueryValuesModeName MAP_MODES[] = {
     {"all", QueryValuesMode::ALL}, {"first", QueryValuesMode::FIRST}, {"last", QueryValuesMode::LAST}};
 constexpr QueryValuesModeName SCALAR_MODES[] = {{"first", QueryValuesMode::FIRST}, {"last", QueryValuesMode::LAST}};
 
+// The axis's parameter name, the same in every function that has one.
+constexpr const char *QUERY_VALUES_PARAMETER = "query_values";
+
 struct ValuesAxis {
 	const char *function_name;
-	const char *parameter_name;
 	const QueryValuesModeName *modes;
 	idx_t mode_count;
 };
 
-constexpr ValuesAxis URL_COMPONENTS_AXIS {"url_components", "query_values", COMPONENT_MODES,
-                                          std::size(COMPONENT_MODES)};
-constexpr ValuesAxis QUERY_PARAMS_AXIS {"query_params", "query_values", MAP_MODES, std::size(MAP_MODES)};
-constexpr ValuesAxis QUERY_PARAMS_FROM_STRING_AXIS {"query_params_from_string", "query_values", MAP_MODES,
-                                                    std::size(MAP_MODES)};
-constexpr ValuesAxis QUERY_PARAMS_LOOSE_AXIS {"query_params_loose", "query_values", MAP_MODES, std::size(MAP_MODES)};
-constexpr ValuesAxis QUERY_PARAM_AXIS {"query_param", "query_values", SCALAR_MODES, std::size(SCALAR_MODES)};
+constexpr ValuesAxis URL_COMPONENTS_AXIS {"url_components", COMPONENT_MODES, std::size(COMPONENT_MODES)};
+constexpr ValuesAxis QUERY_PARAMS_AXIS {"query_params", MAP_MODES, std::size(MAP_MODES)};
+constexpr ValuesAxis QUERY_PARAMS_FROM_STRING_AXIS {"query_params_from_string", MAP_MODES, std::size(MAP_MODES)};
+constexpr ValuesAxis QUERY_PARAMS_LOOSE_AXIS {"query_params_loose", MAP_MODES, std::size(MAP_MODES)};
+constexpr ValuesAxis QUERY_PARAM_AXIS {"query_param", SCALAR_MODES, std::size(SCALAR_MODES)};
+
+// query_params_from_string's pair separator.
+constexpr const char *SEPARATOR_PARAMETER = "sep";
 
 // Every occurrence of every key, in arrival order; `next` chains the occurrences that share a
 // key. One collection pass therefore serves all three value modes: 'first' and 'last' read the
@@ -79,63 +96,109 @@ struct UrlToolsQueryParam {
 	idx_t count;
 };
 
-struct UrlToolsLocalState : public FunctionLocalState {
-	vector<UrlToolsQueryParam> query_params;
+// One per execution thread (the init callback plants it), so a scan's threads never share it.
+struct UrlToolsLocalState {
+	std::vector<UrlToolsQueryParam> query_params;
 	ankerl::unordered_dense::map<std::string_view, idx_t> query_param_index;
-	vector<UrlToolsQueryValue> query_values;
-	vector<std::pair<std::string, std::string>> decoded_pairs;
+	std::vector<UrlToolsQueryValue> query_values;
+	std::vector<std::pair<std::string, std::string>> decoded_pairs;
 	// Sanitized copies of the keys/values that needed one. A deque, not a vector: the collection
 	// holds views into these strings while more are still being appended.
 	std::deque<std::string> sanitized;
 	std::string url_buffer;
 };
 
-static unique_ptr<FunctionLocalState> UrlToolsInitLocalState(ExpressionState &, const BoundFunctionExpression &,
-                                                             FunctionData *) {
-	return make_uniq<UrlToolsLocalState>();
+void UrlToolsInitLocalState(ScalarFunction::InitInput &input) {
+	input.SetInitData<UrlToolsLocalState>();
 }
 
-static std::string_view StripLeadingChar(std::string_view input, char prefix) {
+std::string_view StripLeadingChar(std::string_view input, char prefix) {
 	if (!input.empty() && input.front() == prefix) {
 		return input.substr(1);
 	}
 	return input;
 }
 
-static std::string_view StripTrailingChar(std::string_view input, char suffix) {
+std::string_view StripTrailingChar(std::string_view input, char suffix) {
 	if (!input.empty() && input.back() == suffix) {
 		return input.substr(0, input.size() - 1);
 	}
 	return input;
 }
 
-// Replace each ill-formed UTF-8 byte with U+FFFD so the result is always valid
-// UTF-8 (per-byte, not WHATWG maximal-subpart). Utf8Proc::Analyze reports the first
-// invalid position; for a bad continuation byte that position lands inside the
-// sequence, so back off to the start of the offending sequence before emitting the
-// replacement.
-static string UrlToolsSanitizeUtf8(std::string_view value) {
-	auto data = value.data();
-	auto len = value.size();
-	string out;
-	out.reserve(len);
-	size_t pos = 0;
-	while (pos < len) {
-		size_t invalid_pos = 0;
-		if (Utf8Proc::Analyze(data + pos, len - pos, nullptr, &invalid_pos) != UnicodeType::INVALID) {
-			out.append(data + pos, len - pos);
-			break;
+// The length of the well-formed UTF-8 sequence that starts at `pos`, or 0 when the byte there does
+// not start one: a stray continuation byte, a lead byte the rest of the input cannot complete, an
+// overlong encoding, a surrogate, a code point past U+10FFFF.
+idx_t WellFormedSequenceLength(std::string_view value, idx_t pos) {
+	uint32_t lead = static_cast<uint8_t>(value[pos]);
+	idx_t length;
+	uint32_t code_point;
+	uint32_t overlong_mask;
+	if (lead < 0x80U) {
+		return 1;
+	} else if ((lead & 0xE0U) == 0xC0U) {
+		length = 2;
+		code_point = lead & 0x1FU;
+		overlong_mask = 0x000780U;
+	} else if ((lead & 0xF0U) == 0xE0U) {
+		length = 3;
+		code_point = lead & 0x0FU;
+		overlong_mask = 0x00F800U;
+	} else if ((lead & 0xF8U) == 0xF0U) {
+		length = 4;
+		code_point = lead & 0x07U;
+		overlong_mask = 0x1F0000U;
+	} else {
+		return 0;
+	}
+	if (value.size() - pos < length) {
+		return 0;
+	}
+	for (idx_t index = 1; index < length; index++) {
+		uint32_t continuation = static_cast<uint8_t>(value[pos + index]);
+		if ((continuation & 0xC0U) != 0x80U) {
+			return 0;
 		}
-		size_t valid_len = invalid_pos;
-		while (valid_len > 0) {
-			if (Utf8Proc::Analyze(data + pos, valid_len, nullptr, nullptr) != UnicodeType::INVALID) {
-				break;
-			}
-			valid_len--;
+		code_point = (code_point << 6U) | (continuation & 0x3FU);
+	}
+	if ((code_point & overlong_mask) == 0 || code_point > 0x10FFFFU || (code_point & 0x1FFF800U) == 0xD800U) {
+		return 0;
+	}
+	return length;
+}
+
+bool IsWellFormedUtf8(std::string_view value) {
+	idx_t pos = 0;
+	// Almost every key and value is ASCII; that check is one pass the compiler vectorizes.
+	while (pos < value.size() && static_cast<uint8_t>(value[pos]) < 0x80) {
+		pos++;
+	}
+	while (pos < value.size()) {
+		auto length = WellFormedSequenceLength(value, pos);
+		if (length == 0) {
+			return false;
 		}
-		out.append(data + pos, valid_len);
-		out.append("\xEF\xBF\xBD");
-		pos += valid_len + 1;
+		pos += length;
+	}
+	return true;
+}
+
+// Replace each byte that does not start a well-formed sequence with U+FFFD and resume at the next
+// byte, so the result is always valid UTF-8: per byte, not WHATWG maximal-subpart
+// (test/sql/utf8_sanitize.test pins it).
+std::string UrlToolsSanitizeUtf8(std::string_view value) {
+	std::string out;
+	out.reserve(value.size());
+	idx_t pos = 0;
+	while (pos < value.size()) {
+		auto length = WellFormedSequenceLength(value, pos);
+		if (length == 0) {
+			out.append("\xEF\xBF\xBD");
+			pos++;
+		} else {
+			out.append(value.substr(pos, length));
+			pos += length;
+		}
 	}
 	return out;
 }
@@ -145,33 +208,28 @@ static string UrlToolsSanitizeUtf8(std::string_view value) {
 // this early is what keeps map keys unique: distinct raw keys can collapse onto the same repaired
 // string (every ill-formed byte becomes U+FFFD), and it is the repaired string that lands in the
 // result, so it must be the one the dedup index sees.
-static std::string_view UrlToolsWellFormed(UrlToolsLocalState &local_state, std::string_view value) {
-	auto data = value.empty() ? "" : value.data();
-	if (Utf8Proc::IsValid(data, value.size())) {
+std::string_view UrlToolsWellFormed(UrlToolsLocalState &local_state, std::string_view value) {
+	if (IsWellFormedUtf8(value)) {
 		return value;
 	}
 	return local_state.sanitized.emplace_back(UrlToolsSanitizeUtf8(value));
 }
 
-static string_t UrlToolsAddString(Vector &vec, std::string_view value) {
-	return StringVector::AddString(vec, value.empty() ? "" : value.data(), value.size());
-}
-
 // Repeated keys keep first-occurrence order: the index map is only ever written on insert
 // (try_emplace, never operator[]), so a repeat extends the key's value chain instead of moving
 // the key to the back. One entry per key is what makes the written MAP valid — DuckDB does not
-// check key uniqueness of a hand-written map vector in release builds.
+// check key uniqueness of a hand-written map vector.
 //
 // `override_from` is the first value index of an overriding pass: a key whose whole chain predates
 // it was collected by a weaker source (query_params_loose collects the fragment's pseudo-query
 // first, then lets the query override it), so its first occurrence here REPLACES that chain instead
 // of extending it — while a repeat within the overriding pass appends as usual. A collection with
 // nothing to override passes 0, which no chain can predate.
-static void UrlToolsPutQueryParam(UrlToolsLocalState &local_state, std::string_view key, std::string_view value,
-                                  idx_t override_from) {
+void UrlToolsPutQueryParam(UrlToolsLocalState &local_state, std::string_view key, std::string_view value,
+                           idx_t override_from) {
 	auto well_formed_key = UrlToolsWellFormed(local_state, key);
 	auto value_index = local_state.query_values.size();
-	local_state.query_values.push_back({UrlToolsWellFormed(local_state, value), DConstants::INVALID_INDEX});
+	local_state.query_values.push_back({UrlToolsWellFormed(local_state, value), NO_INDEX});
 
 	auto [entry, inserted] =
 	    local_state.query_param_index.try_emplace(well_formed_key, local_state.query_params.size());
@@ -191,7 +249,7 @@ static void UrlToolsPutQueryParam(UrlToolsLocalState &local_state, std::string_v
 	param.count++;
 }
 
-static void UrlToolsClearQueryParams(UrlToolsLocalState &local_state) {
+void UrlToolsClearQueryParams(UrlToolsLocalState &local_state) {
 	local_state.query_params.clear();
 	local_state.query_param_index.clear();
 	local_state.query_values.clear();
@@ -204,8 +262,8 @@ static void UrlToolsClearQueryParams(UrlToolsLocalState &local_state) {
 // skipped, the key ends at the first '=', '+' decodes to space, then
 // percent-escapes decode. Decoded pairs are collected fully before taking views,
 // so vector growth cannot invalidate them.
-static void UrlToolsCollectCustomSeparated(std::string_view query, std::string_view separator,
-                                           UrlToolsLocalState &local_state) {
+void UrlToolsCollectCustomSeparated(std::string_view query, std::string_view separator,
+                                    UrlToolsLocalState &local_state) {
 	auto &pairs = local_state.decoded_pairs;
 	auto input = query;
 	while (!input.empty()) {
@@ -233,8 +291,8 @@ static void UrlToolsCollectCustomSeparated(std::string_view query, std::string_v
 // Collects the decoded pairs of a raw (undecoded, no leading '?') query string into local_state.
 // The collected views point into `params` or local_state.decoded_pairs, so both must outlive
 // every read of the collection — hence `params` is owned by the caller, not by this function.
-static void UrlToolsCollectQueryParams(std::string_view query, std::string_view separator,
-                                       ada::url_search_params &params, UrlToolsLocalState &local_state) {
+void UrlToolsCollectQueryParams(std::string_view query, std::string_view separator, ada::url_search_params &params,
+                                UrlToolsLocalState &local_state) {
 	if (query.empty()) {
 		return;
 	}
@@ -249,14 +307,45 @@ static void UrlToolsCollectQueryParams(std::string_view query, std::string_view 
 	}
 }
 
+// A VARCHAR vector being filled: its data, its string heap and its validity, fetched once per
+// (re)allocation of the vector. Every row written states its own validity, because the vector may
+// carry the bits of an earlier chunk. The text is valid UTF-8 by construction — repaired on the way
+// into the collection, or read from a VARCHAR — so it is copied into the heap unchecked.
+struct StringColumn {
+	explicit StringColumn(Vector vec)
+	    : heap(vec.GetHeap()), data(vec.GetDataMutable<varchar_t>()), validity(vec.GetValidityMutable()) {
+	}
+
+	void Write(idx_t row, std::string_view text) {
+		data[row] = heap.AddStringUnsafe(text);
+		validity.SetValid(row);
+	}
+
+	void WriteNull(idx_t row) {
+		validity.SetInvalid(row);
+	}
+
+	void Write(idx_t row, std::optional<std::string_view> text) {
+		if (text) {
+			Write(row, *text);
+		} else {
+			WriteNull(row);
+		}
+	}
+
+	Arena heap;
+	varchar_t *data;
+	ValidityMask validity;
+};
+
 // A MAP vector is physically LIST(STRUCT(key, value)): entries are appended to the list child and
-// each row stamps its own (offset, length). ListVector::Reserve grows the child geometrically, so
-// a chunk pays a handful of reallocations rather than one per row — but a grow moves the buffer,
-// so the child data pointers are re-read after every reserve.
+// each row stamps its own (offset, length). The child grows geometrically, so a chunk pays a handful
+// of reallocations rather than one per row — but a grow moves the buffers, so the child columns are
+// re-fetched after every one.
 struct UrlToolsMapWriter {
-	UrlToolsMapWriter(Vector &map_vec, QueryValuesMode mode)
-	    : map_vec(map_vec), keys_vec(MapVector::GetKeys(map_vec)), values_vec(MapVector::GetValues(map_vec)),
-	      mode(mode) {
+	UrlToolsMapWriter(Vector map_vec, QueryValuesMode mode)
+	    : entries(map_vec.GetChild(0)), rows(map_vec.GetDataMutable<list_entry_t>()),
+	      row_validity(map_vec.GetValidityMutable()), mode(mode), columns(FetchColumns(entries, mode)) {
 	}
 
 	// The key is written as it stands and the value is not: an empty key is a key ('?=1' carries
@@ -265,74 +354,121 @@ struct UrlToolsMapWriter {
 	// map keeps either way, so nothing the map could say is lost by saying it once.
 	void WriteRow(idx_t row, UrlToolsLocalState &local_state) {
 		auto &params = local_state.query_params;
-		ListVector::Reserve(map_vec, entry_count + params.size());
-		if (mode == QueryValuesMode::ALL) {
-			ListVector::Reserve(values_vec, value_count + local_state.query_values.size());
-		}
+		ReserveEntries(entry_count + params.size());
 		auto offset = entry_count;
-		auto keys = FlatVector::GetData<string_t>(keys_vec);
 		if (mode == QueryValuesMode::ALL) {
-			auto value_lists = FlatVector::GetData<list_entry_t>(values_vec);
-			auto &value_child = ListVector::GetEntry(values_vec);
-			auto value_strings = FlatVector::GetData<string_t>(value_child);
+			ReserveValues(value_count + local_state.query_values.size());
 			for (const auto &param : params) {
-				keys[entry_count] = UrlToolsAddString(keys_vec, param.key);
-				value_lists[entry_count] = list_entry_t(value_count, param.count);
-				for (auto value = param.first_value; value != DConstants::INVALID_INDEX;) {
-					auto text = local_state.query_values[value].value;
-					if (text.empty()) {
-						FlatVector::SetNull(value_child, value_count, true);
-					} else {
-						value_strings[value_count] = UrlToolsAddString(value_child, text);
-					}
+				columns.keys.Write(entry_count, param.key);
+				columns.value_lists[entry_count] = list_entry_t {value_count, param.count};
+				columns.value_list_validity.SetValid(entry_count);
+				for (auto value = param.first_value; value != NO_INDEX; value = local_state.query_values[value].next) {
+					WriteValue(columns.values, value_count, local_state.query_values[value].value);
 					value_count++;
-					value = local_state.query_values[value].next;
 				}
 				entry_count++;
 			}
 		} else {
-			auto values = FlatVector::GetData<string_t>(values_vec);
 			for (const auto &param : params) {
-				keys[entry_count] = UrlToolsAddString(keys_vec, param.key);
+				columns.keys.Write(entry_count, param.key);
 				auto value = mode == QueryValuesMode::FIRST ? param.first_value : param.last_value;
-				auto text = local_state.query_values[value].value;
-				if (text.empty()) {
-					FlatVector::SetNull(values_vec, entry_count, true);
-				} else {
-					values[entry_count] = UrlToolsAddString(values_vec, text);
-				}
+				WriteValue(columns.values, entry_count, local_state.query_values[value].value);
 				entry_count++;
 			}
 		}
-		FlatVector::GetData<list_entry_t>(map_vec)[row] = list_entry_t(offset, params.size());
+		rows[row] = list_entry_t {offset, params.size()};
+		row_validity.SetValid(row);
+	}
+
+	void WriteNullRow(idx_t row) {
+		WriteEmptyRange(row);
+		row_validity.SetInvalid(row);
 	}
 
 	// A NULL map still carries a list entry; point it at an empty range so nothing reads past the
-	// child's size.
-	void WriteNullRow(idx_t row) {
-		FlatVector::SetNull(map_vec, row, true);
-		FlatVector::GetData<list_entry_t>(map_vec)[row] = list_entry_t(entry_count, 0);
+	// child's size. A struct field's NULL bit is set with its struct row, so that field needs only this.
+	void WriteEmptyRange(idx_t row) {
+		rows[row] = list_entry_t {entry_count, 0};
 	}
 
+	// Trims the children from their reserved capacity down to what was written.
 	void Finish() {
-		ListVector::SetListSize(map_vec, entry_count);
+		entries.SetSize(entry_count);
 		if (mode == QueryValuesMode::ALL) {
-			ListVector::SetListSize(values_vec, value_count);
+			entries.GetChild(1).GetChild(0).SetSize(value_count);
 		}
 	}
 
-	Vector &map_vec;
-	Vector &keys_vec;
-	Vector &values_vec;
+private:
+	// The columns a row writes into, fetched from the entries as they stand — on creation and after every
+	// grow, since a grow moves the buffers.
+	struct Columns {
+		StringColumn keys;
+		// A VARCHAR column for 'first' and 'last'; for 'all', the elements of the per-key value lists.
+		StringColumn values;
+		// 'all' only: the per-key (offset, length) entries of the LIST(VARCHAR) value column.
+		list_entry_t *value_lists;
+		ValidityMask value_list_validity;
+	};
+
+	static Columns FetchColumns(const Vector &entries, QueryValuesMode mode) {
+		auto value_column = entries.GetChild(1);
+		if (mode != QueryValuesMode::ALL) {
+			return {StringColumn(entries.GetChild(0)), StringColumn(std::move(value_column)), nullptr,
+			        ValidityMask {nullptr}};
+		}
+		auto value_lists = value_column.GetDataMutable<list_entry_t>();
+		auto value_list_validity = value_column.GetValidityMutable();
+		return {StringColumn(entries.GetChild(0)), StringColumn(value_column.GetChild(0)), value_lists,
+		        value_list_validity};
+	}
+
+	static void WriteValue(StringColumn &column, idx_t index, std::string_view text) {
+		if (text.empty()) {
+			column.WriteNull(index);
+		} else {
+			column.Write(index, text);
+		}
+	}
+
+	static idx_t GrownCapacity(idx_t capacity, idx_t needed) {
+		return std::max(needed, capacity * 2);
+	}
+
+	void ReserveEntries(idx_t needed) {
+		if (needed <= entry_capacity) {
+			return;
+		}
+		entry_capacity = GrownCapacity(entry_capacity, needed);
+		entries.SetSize(entry_capacity);
+		columns = FetchColumns(entries, mode);
+	}
+
+	void ReserveValues(idx_t needed) {
+		if (needed <= value_capacity) {
+			return;
+		}
+		value_capacity = GrownCapacity(value_capacity, needed);
+		auto value_strings = entries.GetChild(1).GetChild(0);
+		value_strings.SetSize(value_capacity);
+		columns.values = StringColumn(std::move(value_strings));
+	}
+
+	Vector entries;
+	list_entry_t *rows;
+	ValidityMask row_validity;
 	QueryValuesMode mode;
+	Columns columns;
 	idx_t entry_count = 0;
+	idx_t entry_capacity = 0;
 	idx_t value_count = 0;
+	idx_t value_capacity = 0;
 };
 
 // Collects `query` and writes it as one map row. `params` owns the decoded strings the collected
 // views point at, so the collect and the write must share one scope.
-static void UrlToolsWriteQueryParamsMap(UrlToolsMapWriter &writer, idx_t row, std::string_view query,
-                                        std::string_view separator, UrlToolsLocalState &local_state) {
+void UrlToolsWriteQueryParamsMap(UrlToolsMapWriter &writer, idx_t row, std::string_view query,
+                                 std::string_view separator, UrlToolsLocalState &local_state) {
 	ada::url_search_params params;
 	UrlToolsCollectQueryParams(query, separator, params, local_state);
 	writer.WriteRow(row, local_state);
@@ -348,7 +484,7 @@ struct UrlToolsParsedInput {
 	bool relative;
 };
 
-static UrlToolsParsedInput UrlToolsParseInput(std::string_view raw, UrlToolsLocalState &local_state) {
+UrlToolsParsedInput UrlToolsParseInput(std::string_view raw, UrlToolsLocalState &local_state) {
 	auto relative = !raw.empty() && raw.front() == '/' && !(raw.size() >= 2 && raw[1] == '/');
 	if (relative) {
 		local_state.url_buffer.assign("relative:");
@@ -365,7 +501,7 @@ static UrlToolsParsedInput UrlToolsParseInput(std::string_view raw, UrlToolsLoca
 // '?' opens the parameters ('#/cart?utm_source=push', the single-page-app shape) — first, not last:
 // a query starts where the first '?' is, and a later '?' sits inside a value, exactly as it does in a
 // real URL. A fragment with neither is a plain anchor ('#top') and stays out.
-static std::string_view UrlToolsFragmentQuery(std::string_view fragment) {
+std::string_view UrlToolsFragmentQuery(std::string_view fragment) {
 	auto question = fragment.find('?');
 	if (fragment.substr(0, question).find('=') != std::string_view::npos) {
 		return fragment;
@@ -379,7 +515,7 @@ static std::string_view UrlToolsFragmentQuery(std::string_view fragment) {
 // The same question for a string that is not a URL at all (a page title, a half-expanded macro
 // template): parameters start at its FIRST '?' — everything before it is prose — or the whole string
 // is one query when it has no '?' but does have a '='.
-static std::string_view UrlToolsLooseQuery(std::string_view raw) {
+std::string_view UrlToolsLooseQuery(std::string_view raw) {
 	auto question = raw.find('?');
 	if (question != std::string_view::npos) {
 		return raw.substr(question + 1);
@@ -394,8 +530,8 @@ static std::string_view UrlToolsLooseQuery(std::string_view raw) {
 //
 // Both collections own the decoded strings the collected views point at, so the caller owns them —
 // they must outlive the map write, the fragment's as much as the query's.
-static void UrlToolsCollectLooseParams(std::string_view raw, ada::url_search_params &fragment_params,
-                                       ada::url_search_params &query_params, UrlToolsLocalState &local_state) {
+void UrlToolsCollectLooseParams(std::string_view raw, ada::url_search_params &fragment_params,
+                                ada::url_search_params &query_params, UrlToolsLocalState &local_state) {
 	auto parsed = UrlToolsParseInput(raw, local_state);
 	if (!parsed.url) {
 		query_params.reset(UrlToolsLooseQuery(raw));
@@ -423,7 +559,7 @@ static void UrlToolsCollectLooseParams(std::string_view raw, ada::url_search_par
 // caller acts on. So the extension draws none of them and answers NULL for all of it: one spelling
 // of "nothing is here", never an empty string. The single empty string that survives anywhere is a
 // MAP key, where it IS the key and nothing is missing.
-static std::optional<std::string_view> NullIfEmpty(std::string_view value) {
+std::optional<std::string_view> NullIfEmpty(std::string_view value) {
 	if (value.empty()) {
 		return std::nullopt;
 	}
@@ -436,35 +572,35 @@ static std::optional<std::string_view> NullIfEmpty(std::string_view value) {
 // that parses at all carries one.
 using UrlStringField = std::optional<std::string_view> (*)(const ada::url_aggregator &, bool);
 
-static std::optional<std::string_view> UrlSchemeField(const ada::url_aggregator &url, bool relative) {
+std::optional<std::string_view> UrlSchemeField(const ada::url_aggregator &url, bool relative) {
 	if (relative) {
 		return std::nullopt;
 	}
 	return StripTrailingChar(url.get_protocol(), ':');
 }
 
-static std::optional<std::string_view> UrlHostField(const ada::url_aggregator &url, bool relative) {
+std::optional<std::string_view> UrlHostField(const ada::url_aggregator &url, bool relative) {
 	if (relative) {
 		return std::nullopt;
 	}
 	return NullIfEmpty(url.get_hostname());
 }
 
-static std::optional<std::string_view> UrlPathField(const ada::url_aggregator &url, bool) {
+std::optional<std::string_view> UrlPathField(const ada::url_aggregator &url, bool) {
 	return NullIfEmpty(url.get_pathname());
 }
 
-static std::optional<std::string_view> UrlQueryField(const ada::url_aggregator &url, bool) {
+std::optional<std::string_view> UrlQueryField(const ada::url_aggregator &url, bool) {
 	return NullIfEmpty(StripLeadingChar(url.get_search(), '?'));
 }
 
-static std::optional<std::string_view> UrlFragmentField(const ada::url_aggregator &url, bool) {
+std::optional<std::string_view> UrlFragmentField(const ada::url_aggregator &url, bool) {
 	return NullIfEmpty(StripLeadingChar(url.get_hash(), '#'));
 }
 
 // ada normalizes the port away when it equals the scheme's default (WHATWG), and reports what is
 // left as an already-validated 16-bit decimal — so the conversion cannot fail.
-static std::optional<uint16_t> UrlPortField(const ada::url_aggregator &url, bool relative) {
+std::optional<uint16_t> UrlPortField(const ada::url_aggregator &url, bool relative) {
 	if (relative || !url.has_port()) {
 		return std::nullopt;
 	}
@@ -474,469 +610,322 @@ static std::optional<uint16_t> UrlPortField(const ada::url_aggregator &url, bool
 	return value;
 }
 
-static LogicalType QueryParamsMapType(QueryValuesMode mode) {
-	auto value_type = mode == QueryValuesMode::ALL ? LogicalType::LIST(LogicalType::VARCHAR) : LogicalType::VARCHAR;
-	return LogicalType::MAP(LogicalType::VARCHAR, value_type);
+// A bind error the caller made. The code makes DuckDB report it as its own Binder Error, as it
+// reports an unknown argument name.
+[[noreturn]] void ThrowBinderError(const std::string &message) {
+	throw Exception(DUCKDB_V2_ERROR_QUERY_BINDER, message);
+}
+
+std::string QueryParamsMapTypeName(QueryValuesMode mode) {
+	return mode == QueryValuesMode::ALL ? "MAP(VARCHAR, VARCHAR[])" : "MAP(VARCHAR, VARCHAR)";
 }
 
 // The query_values axis selects the shape of the query field: 'raw' hands back the undecoded query
 // string and collects nothing, the parsed modes hand back a MAP whose value type is what the mode
 // promises.
-static LogicalType UrlComponentsType(QueryValuesMode mode) {
-	child_list_t<LogicalType> children {{"scheme", LogicalType::VARCHAR},
-	                                    {"host", LogicalType::VARCHAR},
-	                                    {"port", LogicalType::USMALLINT},
-	                                    {"path", LogicalType::VARCHAR}};
-	if (mode == QueryValuesMode::RAW) {
-		children.push_back({"query", LogicalType::VARCHAR});
-	} else {
-		children.push_back({"query_params", QueryParamsMapType(mode)});
-	}
-	children.push_back({"fragment", LogicalType::VARCHAR});
-	return LogicalType::STRUCT(children);
+std::string UrlComponentsTypeName(QueryValuesMode mode) {
+	auto query_field =
+	    mode == QueryValuesMode::RAW ? std::string("query VARCHAR") : "query_params " + QueryParamsMapTypeName(mode);
+	return "STRUCT(scheme VARCHAR, host VARCHAR, port USMALLINT, path VARCHAR, " + query_field + ", fragment VARCHAR)";
 }
 
-static string ValuesAxisModeList(const ValuesAxis &axis) {
-	vector<string> names;
+std::string ValuesAxisModeList(const ValuesAxis &axis) {
+	std::string names;
 	for (idx_t index = 0; index < axis.mode_count; index++) {
-		names.push_back(StringUtil::Format("'%s'", axis.modes[index].name));
-	}
-	return StringUtil::Join(names, ", ");
-}
-
-// A named call arrives at bind as an ordinary positional argument carrying an alias, so the alias
-// is the only thing that can tell two same-typed optionals apart:
-// query_params_from_string(qs, values := 'all') names the second optional without supplying the
-// first, while query_params_from_string(qs, '|') is still a separator. Returns, per parameter, the
-// index of the argument filling it (INVALID_INDEX when the caller left it out).
-//
-// An alias does not by itself mean the caller wrote a name: a column reference reaches bind
-// carrying its column name. An unrecognized alias is therefore a caller bug only on a foldable
-// argument; on a column it may be the column's own name, so the column falls through to its
-// position and is rejected there under the parameter's name — as a second value for a parameter
-// already filled, or by that parameter's own constant check.
-// An unresolved placeholder is neither — it cannot be classified until it has a value, so the bind
-// is deferred to execution time.
-static vector<idx_t> BindNamedArguments(const char *function_name, const vector<unique_ptr<Expression>> &arguments,
-                                        idx_t first_optional, const vector<string> &names) {
-	vector<idx_t> filled_by(names.size(), DConstants::INVALID_INDEX);
-	for (idx_t argument_index = first_optional; argument_index < arguments.size(); argument_index++) {
-		auto &argument = *arguments[argument_index];
-		auto &alias = argument.GetAlias();
-		auto named = std::find(names.begin(), names.end(), alias);
-		if (named == names.end() && !alias.empty()) {
-			if (argument.HasParameter()) {
-				throw ParameterNotResolvedException();
-			}
-			if (argument.IsFoldable()) {
-				throw BinderException("%s: Unknown argument '%s'", function_name, alias);
-			}
+		if (index > 0) {
+			names += ", ";
 		}
-		auto parameter =
-		    named != names.end() ? static_cast<idx_t>(named - names.begin()) : argument_index - first_optional;
-		if (filled_by[parameter] != DConstants::INVALID_INDEX) {
-			throw BinderException("%s: argument '%s' specified more than once", function_name, names[parameter]);
-		}
-		filled_by[parameter] = argument_index;
+		names += "'" + std::string(axis.modes[index].name) + "'";
 	}
-	return filled_by;
+	return names;
 }
 
 // An argument the binder has to resolve — the axis, which selects the result type, and the
 // separator — is a constant of the call: a column reference or a NULL is a caller bug, loud here.
 // `expected` completes the error messages ("one of 'all', 'first', 'last'").
 //
-// Bind sees the argument before DuckDB's implicit cast to VARCHAR, so an ENUM arrives as an ENUM. It
-// is cast here, through the database's casts as DuckDB's own would be, and the argument is replaced
-// by the VARCHAR it names under its alias: left to DuckDB, the cast it inserts carries no alias, and
-// the re-bind of a serialized plan would read a named argument as the optional before it.
-static string BindConstantStringArgument(ClientContext &context, unique_ptr<Expression> &argument,
-                                         const char *function_name, const char *parameter_name,
-                                         const string &expected) {
-	if (argument->HasParameter()) {
-		throw ParameterNotResolvedException();
+// The resolve-types pass sees the argument before DuckDB's implicit cast to VARCHAR, so an ENUM
+// arrives as an ENUM and is cast here, through the client's casts as DuckDB's own would be. An
+// unresolved placeholder propagates DuckDB's own "not resolved" error, which defers the bind to
+// EXECUTE; an expression that fails to evaluate propagates its own error.
+std::string BindConstantStringArgument(FunctionBindInput &input, const char *function_name, const char *parameter_name,
+                                       const std::string &expected) {
+	// The parameter has a default, so the call always carries it: the binder places a named, positional or
+	// defaulted argument at its signature position, and FindArg reads that position from the signature.
+	// Only a registration without the parameter finds nothing.
+	auto index = input.FindArg(parameter_name);
+	if (!index) {
+		throw InvalidInputException(std::string(function_name) + " is registered without the parameter " +
+		                            parameter_name);
 	}
-	if (!argument->IsFoldable()) {
-		throw BinderException("%s: %s must be a constant, %s", function_name, parameter_name, expected);
+	std::optional<Value> value;
+	try {
+		value = input.GetConstantArgument(*index);
+	} catch (const Exception &error) {
+		if (error.GetCode() != DUCKDB_V2_ERROR_QUERY_BINDER) {
+			throw;
+		}
+		ThrowBinderError(std::string(function_name) + ": " + parameter_name + " must be a constant, " + expected);
 	}
-	auto value = ExpressionExecutor::EvaluateScalar(context, *argument).CastAs(context, LogicalType::VARCHAR);
-	if (value.IsNull()) {
-		throw BinderException("%s: %s must not be NULL, expected %s", function_name, parameter_name, expected);
+	if (value->IsNull()) {
+		ThrowBinderError(std::string(function_name) + ": " + parameter_name + " must not be NULL, expected " +
+		                 expected);
 	}
-	auto alias = argument->GetAlias();
-	argument = make_uniq<BoundConstantExpression>(value);
-	argument->SetAlias(std::move(alias));
-	return StringValue::Get(value);
+	auto &factory = input.GetContext().GetFactory();
+	auto text = value->Cast(factory, factory.CreateType(LogicalTypeId::VARCHAR));
+	return std::string(text.Get<varchar_t>().view());
 }
 
-static string BindValuesAxisArgument(ClientContext &context, unique_ptr<Expression> &argument, const ValuesAxis &axis) {
-	return BindConstantStringArgument(context, argument, axis.function_name, axis.parameter_name,
+std::string BindValuesAxisArgument(FunctionBindInput &input, const ValuesAxis &axis) {
+	return BindConstantStringArgument(input, axis.function_name, QUERY_VALUES_PARAMETER,
 	                                  "one of " + ValuesAxisModeList(axis));
 }
 
-static QueryValuesMode LookupQueryValuesMode(const string &name, const ValuesAxis &axis) {
+QueryValuesMode LookupQueryValuesMode(const std::string &name, const ValuesAxis &axis) {
 	for (idx_t index = 0; index < axis.mode_count; index++) {
 		if (name == axis.modes[index].name) {
 			return axis.modes[index].mode;
 		}
 	}
-	throw BinderException("%s: unknown %s '%s', expected one of %s", axis.function_name, axis.parameter_name, name,
-	                      ValuesAxisModeList(axis));
+	ThrowBinderError(std::string(axis.function_name) + ": unknown " + QUERY_VALUES_PARAMETER + " '" + name +
+	                 "', expected one of " + ValuesAxisModeList(axis));
 }
 
-static QueryValuesMode BindQueryValuesMode(ClientContext &context, unique_ptr<Expression> &argument,
-                                           const ValuesAxis &axis) {
-	return LookupQueryValuesMode(BindValuesAxisArgument(context, argument, axis), axis);
+QueryValuesMode BindQueryValuesMode(FunctionBindInput &input, const ValuesAxis &axis) {
+	return LookupQueryValuesMode(BindValuesAxisArgument(input, axis), axis);
 }
 
-struct QueryValuesBindData : public FunctionData {
-	explicit QueryValuesBindData(QueryValuesMode mode) : mode(mode) {
-	}
-
+struct QueryValuesBindData {
 	QueryValuesMode mode;
 
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<QueryValuesBindData>(mode);
-	}
-	bool Equals(const FunctionData &other) const override {
-		return mode == other.Cast<QueryValuesBindData>().mode;
+	bool operator==(const QueryValuesBindData &other) const {
+		return mode == other.mode;
 	}
 };
 
-static QueryValuesMode BindOptionalMode(ClientContext &context, vector<unique_ptr<Expression>> &arguments,
-                                        idx_t argument_index, const ValuesAxis &axis, QueryValuesMode fallback) {
-	if (argument_index == DConstants::INVALID_INDEX) {
-		return fallback;
-	}
-	return BindQueryValuesMode(context, arguments[argument_index], axis);
+// The axis selects the result type, so the resolve-types pass reads it; the bind pass reads it again
+// for the bind data, which only that pass may set. Both run on every bind, including the re-bind of
+// a deserialized plan, so the bind data needs no serialization of its own.
+template <const ValuesAxis &AXIS>
+void ResolveQueryParamsMapType(ScalarFunction::ResolveTypesInput &input) {
+	auto mode = BindQueryValuesMode(input, AXIS);
+	input.SetReturnType(input.GetContext().GetFactory().ParseType(QueryParamsMapTypeName(mode)));
 }
 
-// The one-argument spelling is the 'raw' mode, bound through the same path so the two are
-// observationally identical. The mode is re-derived from the argument on every bind — including
-// the re-bind of a deserialized plan — so the bind data needs no serialization callbacks of its own.
-static unique_ptr<FunctionData> UrlComponentsBind(ClientContext &context, ScalarFunction &bound_function,
-                                                  vector<unique_ptr<Expression>> &arguments) {
-	auto filled_by = BindNamedArguments("url_components", arguments, 1, {"query_values"});
-	auto mode = BindOptionalMode(context, arguments, filled_by[0], URL_COMPONENTS_AXIS, QueryValuesMode::RAW);
-	bound_function.SetReturnType(UrlComponentsType(mode));
-	return make_uniq<QueryValuesBindData>(mode);
+void ResolveUrlComponentsType(ScalarFunction::ResolveTypesInput &input) {
+	auto mode = BindQueryValuesMode(input, URL_COMPONENTS_AXIS);
+	input.SetReturnType(input.GetContext().GetFactory().ParseType(UrlComponentsTypeName(mode)));
 }
 
-// query_params and query_params_loose take the same axis over the same single optional argument and
-// differ only in where a row's parameters come from, so they share their bind rather than keeping two
-// copies of it in step.
-static unique_ptr<FunctionData> BindQueryParamsMapMode(ClientContext &context, ScalarFunction &bound_function,
-                                                       vector<unique_ptr<Expression>> &arguments,
-                                                       const ValuesAxis &axis) {
-	auto filled_by = BindNamedArguments(axis.function_name, arguments, 1, {"query_values"});
-	auto mode = BindOptionalMode(context, arguments, filled_by[0], axis, QueryValuesMode::ALL);
-	bound_function.SetReturnType(QueryParamsMapType(mode));
-	return make_uniq<QueryValuesBindData>(mode);
+template <const ValuesAxis &AXIS>
+void BindQueryValues(ScalarFunction::BindInput &input) {
+	input.SetBindData<QueryValuesBindData>(QueryValuesBindData {BindQueryValuesMode(input, AXIS)});
 }
 
-static unique_ptr<FunctionData> QueryParamsBind(ClientContext &context, ScalarFunction &bound_function,
-                                                vector<unique_ptr<Expression>> &arguments) {
-	return BindQueryParamsMapMode(context, bound_function, arguments, QUERY_PARAMS_AXIS);
-}
-
-static unique_ptr<FunctionData> QueryParamsLooseBind(ClientContext &context, ScalarFunction &bound_function,
-                                                     vector<unique_ptr<Expression>> &arguments) {
-	return BindQueryParamsMapMode(context, bound_function, arguments, QUERY_PARAMS_LOOSE_AXIS);
-}
-
-// Both optionals are resolved here, and the bind data carries their values. A bound plan serializes
-// each child's alias with it, so a re-bind sees the names again and re-derives both from the
-// arguments (test/plan pins it). No Serialize/Deserialize callbacks needed.
-struct QueryParamsFromStringBindData : public FunctionData {
-	QueryParamsFromStringBindData(QueryValuesMode mode, string separator)
-	    : mode(mode), separator(std::move(separator)) {
-	}
-
+struct QueryParamsFromStringBindData {
 	QueryValuesMode mode;
-	string separator;
+	std::string separator;
 
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<QueryParamsFromStringBindData>(mode, separator);
-	}
-	bool Equals(const FunctionData &other) const override {
-		auto &other_data = other.Cast<QueryParamsFromStringBindData>();
-		return mode == other_data.mode && separator == other_data.separator;
+	bool operator==(const QueryParamsFromStringBindData &other) const {
+		return mode == other.mode && separator == other.separator;
 	}
 };
 
 // The separator is a constant of the call, so an empty one is a bind error and the function never
-// throws at runtime: DuckDB may then evaluate it once per storage dictionary value instead of once
+// fails at runtime: DuckDB may then evaluate it once per storage dictionary value instead of once
 // per row.
-static unique_ptr<FunctionData> QueryParamsFromStringBind(ClientContext &context, ScalarFunction &bound_function,
-                                                          vector<unique_ptr<Expression>> &arguments) {
+void BindQueryParamsFromString(ScalarFunction::BindInput &input) {
 	const auto &axis = QUERY_PARAMS_FROM_STRING_AXIS;
-	constexpr auto separator_name = "sep";
-	auto filled_by = BindNamedArguments(axis.function_name, arguments, 1, {separator_name, axis.parameter_name});
-	string separator = "&";
-	if (filled_by[0] != DConstants::INVALID_INDEX) {
-		separator = BindConstantStringArgument(context, arguments[filled_by[0]], axis.function_name, separator_name,
-		                                       "a non-empty string");
-		if (separator.empty()) {
-			throw BinderException("%s: %s must not be empty", axis.function_name, separator_name);
-		}
+	auto separator = BindConstantStringArgument(input, axis.function_name, SEPARATOR_PARAMETER, "a non-empty string");
+	if (separator.empty()) {
+		ThrowBinderError(std::string(axis.function_name) + ": " + SEPARATOR_PARAMETER + " must not be empty");
 	}
-	auto mode = BindOptionalMode(context, arguments, filled_by[1], axis, QueryValuesMode::ALL);
-	bound_function.SetReturnType(QueryParamsMapType(mode));
-	return make_uniq<QueryParamsFromStringBindData>(mode, std::move(separator));
+	input.SetBindData<QueryParamsFromStringBindData>(
+	    QueryParamsFromStringBindData {BindQueryValuesMode(input, axis), std::move(separator)});
 }
 
-static unique_ptr<FunctionData> QueryParamBind(ClientContext &context, ScalarFunction &,
-                                               vector<unique_ptr<Expression>> &arguments) {
-	auto filled_by = BindNamedArguments("query_param", arguments, 2, {"query_values"});
-	if (filled_by[0] == DConstants::INVALID_INDEX) {
-		return make_uniq<QueryValuesBindData>(QueryValuesMode::LAST);
-	}
-	auto name = BindValuesAxisArgument(context, arguments[filled_by[0]], QUERY_PARAM_AXIS);
+void BindQueryParam(ScalarFunction::BindInput &input) {
+	auto name = BindValuesAxisArgument(input, QUERY_PARAM_AXIS);
 	// 'all' is a legal mode on every map-returning function; a scalar result cannot carry a list, so
 	// name the function that hands one back rather than only listing what is allowed here.
 	if (name == "all") {
-		throw BinderException("query_param: query_values 'all' has no scalar result, use query_params(url, 'all')");
+		ThrowBinderError("query_param: query_values 'all' has no scalar result, use query_params(url, 'all')");
 	}
-	return make_uniq<QueryValuesBindData>(LookupQueryValuesMode(name, QUERY_PARAM_AXIS));
+	input.SetBindData<QueryValuesBindData>(QueryValuesBindData {LookupQueryValuesMode(name, QUERY_PARAM_AXIS)});
 }
 
-static QueryValuesMode BoundQueryValuesMode(ExpressionState &state) {
-	return state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<QueryValuesBindData>().mode;
+std::string_view VarcharArgument(const VectorView &view, idx_t row) {
+	return view.Data<varchar_t>()[view.SelAt(row)].view();
 }
 
-static UrlToolsLocalState &GetUrlToolsLocalState(ExpressionState &state) {
-	auto state_ptr = ExecuteFunctionState::GetFunctionState(state);
-	D_ASSERT(state_ptr);
-	return state_ptr->Cast<UrlToolsLocalState>();
-}
+// url_components(url [, query_values]) -> STRUCT(scheme, host, port, path, query VARCHAR | query_params MAP,
+// fragment). Total over arbitrary input: unparseable values yield a NULL row instead of an error, so one junk
+// value cannot fail a whole scan.
+void UrlComponentsScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto mode = input.GetBindData<QueryValuesBindData>().mode;
+	auto urls = input.GetArg(0).GetView();
+	auto count = input.GetRowCount();
+	auto result = input.GetResult();
+	// SetNull below checks its row against the vector's size, so the size comes first: it may reallocate,
+	// which would invalidate every pointer fetched before it.
+	result.SetSize(count);
+	auto row_validity = result.GetValidityMutable();
 
-// url_components(varchar [, query_values]) -> STRUCT(scheme, host, port, path,
-// query VARCHAR | query_params MAP, fragment). Total over arbitrary input: unparseable values
-// yield a NULL row instead of an error, so one junk value cannot fail a whole scan.
-inline void UrlComponentsScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-	auto mode = BoundQueryValuesMode(state);
-
-	// An all-constant call is folded by evaluating a single row and reading row 0 of the result,
-	// which the executor requires to be a CONSTANT_VECTOR — a flat answer there is a contract
-	// violation, not a shape it adapts to. UnaryExecutor carried this for us; a hand-written vector
-	// carries it itself: write row 0, then flip the type once the writes are done.
-	auto constant_result = args.AllConstant();
-	auto row_count = constant_result ? 1 : args.size();
-
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	auto &children = StructVector::GetEntries(result);
-	D_ASSERT(children.size() == 6);
-	for (auto &child : children) {
-		child->SetVectorType(VectorType::FLAT_VECTOR);
-	}
-	auto &scheme_vec = *children[0];
-	auto &host_vec = *children[1];
-	auto &port_vec = *children[2];
-	auto &path_vec = *children[3];
-	auto &query_vec = *children[4];
-	auto &fragment_vec = *children[5];
-
-	std::optional<UrlToolsMapWriter> map_writer;
-	if (mode != QueryValuesMode::RAW) {
-		map_writer.emplace(query_vec, mode);
+	StringColumn scheme(result.GetChild(0));
+	StringColumn host(result.GetChild(1));
+	auto port_vec = result.GetChild(2);
+	auto ports = port_vec.GetDataMutable<uint16_t>();
+	auto port_validity = port_vec.GetValidityMutable();
+	StringColumn path(result.GetChild(3));
+	StringColumn fragment(result.GetChild(5));
+	// The query field: the raw string, or the map the parsed modes collect.
+	std::optional<StringColumn> query;
+	std::optional<UrlToolsMapWriter> query_params;
+	if (mode == QueryValuesMode::RAW) {
+		query.emplace(result.GetChild(4));
+	} else {
+		query_params.emplace(result.GetChild(4), mode);
 	}
 
-	auto set_null_row = [&](idx_t row) {
-		FlatVector::SetNull(result, row, true);
-		for (auto &child : children) {
-			FlatVector::SetNull(*child, row, true);
-		}
-		if (map_writer) {
-			map_writer->WriteNullRow(row);
+	// A NULL struct row requires NULL fields, which SetNull sets with it. It leaves a NULL map's list entry
+	// alone, and that entry still has to point inside the map's child.
+	auto write_null_row = [&](idx_t row) {
+		result.SetNull(row);
+		if (query_params) {
+			query_params->WriteEmptyRange(row);
 		}
 	};
-	auto set_string_field = [](Vector &vec, idx_t row, std::optional<std::string_view> value) {
-		if (!value) {
-			FlatVector::SetNull(vec, row, true);
-			return;
-		}
-		FlatVector::GetData<string_t>(vec)[row] = UrlToolsAddString(vec, *value);
-	};
 
-	UnifiedVectorFormat input_data;
-	args.data[0].ToUnifiedFormat(args.size(), input_data);
-	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
-
-	for (idx_t row = 0; row < row_count; row++) {
-		auto input_idx = input_data.sel->get_index(row);
-		if (!input_data.validity.RowIsValid(input_idx)) {
-			set_null_row(row);
+	for (idx_t row = 0; row < count; row++) {
+		if (!urls.IsValid(row)) {
+			write_null_row(row);
 			continue;
 		}
-		auto &input = inputs[input_idx];
-		std::string_view raw(input.GetDataUnsafe(), input.GetSize());
+		auto raw = VarcharArgument(urls, row);
 		if (raw.empty()) {
-			set_null_row(row);
+			write_null_row(row);
 			continue;
 		}
 		auto parsed = UrlToolsParseInput(raw, local_state);
 		if (!parsed.url) {
-			set_null_row(row);
+			write_null_row(row);
 			continue;
 		}
 		auto &url = *parsed.url;
 
-		set_string_field(scheme_vec, row, UrlSchemeField(url, parsed.relative));
-		set_string_field(host_vec, row, UrlHostField(url, parsed.relative));
+		row_validity.SetValid(row);
+		scheme.Write(row, UrlSchemeField(url, parsed.relative));
+		host.Write(row, UrlHostField(url, parsed.relative));
 		auto port = UrlPortField(url, parsed.relative);
 		if (port) {
-			FlatVector::GetData<uint16_t>(port_vec)[row] = *port;
+			ports[row] = *port;
+			port_validity.SetValid(row);
 		} else {
-			FlatVector::SetNull(port_vec, row, true);
+			port_validity.SetInvalid(row);
 		}
-		set_string_field(path_vec, row, UrlPathField(url, parsed.relative));
-		set_string_field(fragment_vec, row, UrlFragmentField(url, parsed.relative));
-
-		auto query = UrlQueryField(url, parsed.relative);
-		if (map_writer) {
-			UrlToolsWriteQueryParamsMap(*map_writer, row, query.value_or(std::string_view()), "&", local_state);
+		path.Write(row, UrlPathField(url, parsed.relative));
+		auto query_text = UrlQueryField(url, parsed.relative);
+		if (query) {
+			query->Write(row, query_text);
 		} else {
-			set_string_field(query_vec, row, query);
+			UrlToolsWriteQueryParamsMap(*query_params, row, query_text.value_or(std::string_view()), "&", local_state);
 		}
+		fragment.Write(row, UrlFragmentField(url, parsed.relative));
 	}
 
-	if (map_writer) {
-		map_writer->Finish();
-	}
-	if (constant_result) {
-		// A constant STRUCT carries the vector type down to its children; DuckDB verifies it.
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-		for (auto &child : children) {
-			child->SetVectorType(VectorType::CONSTANT_VECTOR);
-		}
+	if (query_params) {
+		query_params->Finish();
 	}
 }
 
-// Every map-returning function shares one result shape: a flat map vector written row by row, and
-// the constant-vector contract an all-constant call carries (see UrlComponentsScalarFun — the
-// executor evaluates one row and reads row 0 back, which it requires to be CONSTANT). Only where a
-// row's parameters come from differs, so that is all a caller writes — and the contract is held in
-// one place rather than in a copy per function.
-template <class WriteRows>
-static void UrlToolsWriteMapResult(DataChunk &args, Vector &result, QueryValuesMode mode, WriteRows write_rows) {
-	auto constant_result = args.AllConstant();
-	result.SetVectorType(VectorType::FLAT_VECTOR);
-	UrlToolsMapWriter writer(result, mode);
-	write_rows(writer, constant_result ? 1 : args.size());
+// Every map-returning function shares one result shape: a map vector written row by row from the first
+// argument, NULL for a NULL input. Only where a row's parameters come from differs, so that is all a
+// caller writes.
+template <class WriteRow>
+void UrlToolsWriteMapResult(ScalarFunction::ExecInput &input, QueryValuesMode mode, WriteRow write_row) {
+	auto texts = input.GetArg(0).GetView();
+	auto count = input.GetRowCount();
+	UrlToolsMapWriter writer(input.GetResult(), mode);
+	for (idx_t row = 0; row < count; row++) {
+		if (!texts.IsValid(row)) {
+			writer.WriteNullRow(row);
+			continue;
+		}
+		write_row(writer, row, VarcharArgument(texts, row));
+	}
 	writer.Finish();
-	if (constant_result) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
-// query_params(varchar [, query_values]) -> MAP of decoded query parameters. Accepts the same inputs
-// as url_components; anything without a parseable query yields an empty map, so downstream key access
-// stays uniform. NULL input is the one NULL map: it is the absence of a URL, not of parameters.
-inline void QueryParamsScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-
-	UnifiedVectorFormat input_data;
-	args.data[0].ToUnifiedFormat(args.size(), input_data);
-	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
-
-	UrlToolsWriteMapResult(args, result, BoundQueryValuesMode(state), [&](UrlToolsMapWriter &writer, idx_t row_count) {
-		for (idx_t row = 0; row < row_count; row++) {
-			auto input_idx = input_data.sel->get_index(row);
-			if (!input_data.validity.RowIsValid(input_idx)) {
-				writer.WriteNullRow(row);
-				continue;
-			}
-			auto &input = inputs[input_idx];
-			auto parsed = UrlToolsParseInput(std::string_view(input.GetDataUnsafe(), input.GetSize()), local_state);
-			auto query =
-			    parsed.url ? StripLeadingChar(std::string_view(parsed.url->get_search()), '?') : std::string_view();
-			UrlToolsWriteQueryParamsMap(writer, row, query, "&", local_state);
-		}
-	});
+// query_params(url [, query_values]) -> MAP of decoded query parameters. Accepts the same inputs as
+// url_components; anything without a parseable query yields an empty map, so downstream key access stays
+// uniform. NULL input is the one NULL map: it is the absence of a URL, not of parameters.
+void QueryParamsScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	UrlToolsWriteMapResult(input, input.GetBindData<QueryValuesBindData>().mode,
+	                       [&](UrlToolsMapWriter &writer, idx_t row, std::string_view url) {
+		                       auto parsed = UrlToolsParseInput(url, local_state);
+		                       auto query =
+		                           parsed.url ? StripLeadingChar(parsed.url->get_search(), '?') : std::string_view();
+		                       UrlToolsWriteQueryParamsMap(writer, row, query, "&", local_state);
+	                       });
 }
 
-// query_params_loose(varchar [, query_values]) -> MAP from a string that CARRIES parameters without
-// having to be a well-formed URL: a single-page-app fragment ('#/cart?utm_source=push'), a page title
-// with a query tail, a bare query string. What it does NOT collect is the point: a plain anchor
-// ('#top') and prose are not parameters, so a fragment needs a '?' or a '=' before it counts.
-inline void QueryParamsLooseScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-
-	UnifiedVectorFormat input_data;
-	args.data[0].ToUnifiedFormat(args.size(), input_data);
-	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
-
-	UrlToolsWriteMapResult(args, result, BoundQueryValuesMode(state), [&](UrlToolsMapWriter &writer, idx_t row_count) {
-		for (idx_t row = 0; row < row_count; row++) {
-			auto input_idx = input_data.sel->get_index(row);
-			if (!input_data.validity.RowIsValid(input_idx)) {
-				writer.WriteNullRow(row);
-				continue;
-			}
-			auto &input = inputs[input_idx];
-			ada::url_search_params fragment_params;
-			ada::url_search_params query_params;
-			UrlToolsCollectLooseParams(std::string_view(input.GetDataUnsafe(), input.GetSize()), fragment_params,
-			                           query_params, local_state);
-			writer.WriteRow(row, local_state);
-			UrlToolsClearQueryParams(local_state);
-		}
-	});
+// query_params_loose(text [, query_values]) -> MAP from a string that CARRIES parameters without having to
+// be a well-formed URL: a single-page-app fragment ('#/cart?utm_source=push'), a page title with a query
+// tail, a bare query string. What it does NOT collect is the point: a plain anchor ('#top') and prose are
+// not parameters, so a fragment needs a '?' or a '=' before it counts. A URL can carry both, and then a key
+// its query carries replaces every value the fragment gave that key.
+void QueryParamsLooseScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	UrlToolsWriteMapResult(input, input.GetBindData<QueryValuesBindData>().mode,
+	                       [&](UrlToolsMapWriter &writer, idx_t row, std::string_view text) {
+		                       ada::url_search_params fragment_params;
+		                       ada::url_search_params query_params;
+		                       UrlToolsCollectLooseParams(text, fragment_params, query_params, local_state);
+		                       writer.WriteRow(row, local_state);
+		                       UrlToolsClearQueryParams(local_state);
+	                       });
 }
 
-// query_params_from_string(varchar [, sep [, values]]) -> MAP from a bare query string (no URL
-// around it); a leading '?' is tolerated. The separator comes from the bind data.
-inline void QueryParamsFromStringScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-	auto &bind_data = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<QueryParamsFromStringBindData>();
-
-	UnifiedVectorFormat input_data;
-	args.data[0].ToUnifiedFormat(args.size(), input_data);
-	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
-
+// query_params_from_string(query [, sep [, query_values]]) -> MAP from a bare query string (no URL around
+// it); a leading '?' is tolerated. The separator comes from the bind data.
+void QueryParamsFromStringScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto &bind_data = input.GetBindData<QueryParamsFromStringBindData>();
 	std::string_view separator(bind_data.separator);
-
-	UrlToolsWriteMapResult(args, result, bind_data.mode, [&](UrlToolsMapWriter &writer, idx_t row_count) {
-		for (idx_t row = 0; row < row_count; row++) {
-			auto input_idx = input_data.sel->get_index(row);
-			if (!input_data.validity.RowIsValid(input_idx)) {
-				writer.WriteNullRow(row);
-				continue;
-			}
-			auto &input = inputs[input_idx];
-			auto query = StripLeadingChar(std::string_view(input.GetDataUnsafe(), input.GetSize()), '?');
-			UrlToolsWriteQueryParamsMap(writer, row, query, separator, local_state);
-		}
+	UrlToolsWriteMapResult(input, bind_data.mode, [&](UrlToolsMapWriter &writer, idx_t row, std::string_view query) {
+		UrlToolsWriteQueryParamsMap(writer, row, StripLeadingChar(query, '?'), separator, local_state);
 	});
 }
 
-// query_param(varchar, varchar [, values]) -> the decoded value of one key. It stops at that value:
-// no map is built and no per-key collection happens, which is the whole reason to reach for it
-// instead of query_params(url)[key]. An absent key, a valueless key ('?flag') and a key with an
-// empty value ('?a=') all answer NULL — the same answer query_params(url)[key] gives, since an empty
-// value is written as NULL there too. A caller who needs to tell them apart asks the map for its
-// keys, which is where that fact lives.
-inline void QueryParamScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-	auto mode = BoundQueryValuesMode(state);
-
-	BinaryExecutor::ExecuteWithNulls<string_t, string_t, string_t>(
-	    args.data[0], args.data[1], result, args.size(),
-	    [&](const string_t &url_input, const string_t &key_input, ValidityMask &mask, idx_t row) {
-		    auto parsed =
-		        UrlToolsParseInput(std::string_view(url_input.GetDataUnsafe(), url_input.GetSize()), local_state);
+// query_param(url, key [, query_values]) -> the decoded value of one key. It stops at that value: no map is
+// built and no per-key collection happens, which is the whole reason to reach for it instead of
+// query_params(url)[key]. An absent key, a valueless key ('?flag') and a key with an empty value ('?a=') all
+// answer NULL — the same answer query_params(url)[key] gives, since an empty value is written as NULL there
+// too. A caller who needs to tell them apart asks the map for its keys, which is where that fact lives.
+void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto mode = input.GetBindData<QueryValuesBindData>().mode;
+	auto urls = input.GetArg(0);
+	auto keys = input.GetArg(1);
+	auto result = input.GetResult();
+	auto heap = result.GetHeap();
+	// The axis is read from the bind data, so the executor is handed only the url and key columns.
+	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t, varchar_t>(
+	    urls, keys, result, input.GetRowCount(),
+	    [&](const varchar_t &url, const varchar_t &key_input) -> std::optional<varchar_t> {
+		    auto parsed = UrlToolsParseInput(url.view(), local_state);
 		    if (!parsed.url) {
-			    mask.SetInvalid(row);
-			    return string_t();
+			    return std::nullopt;
 		    }
 		    ada::url_search_params params;
-		    params.reset(StripLeadingChar(std::string_view(parsed.url->get_search()), '?'));
+		    params.reset(StripLeadingChar(parsed.url->get_search(), '?'));
 
-		    // The map's keys are the sanitized ones, so the comparison has to run against those too
-		    // — otherwise a key with ill-formed bytes would be unreachable through this function.
+		    // The map's keys are the sanitized ones, so the comparison has to run against those too —
+		    // otherwise a key with ill-formed bytes would be unreachable through this function.
 		    local_state.sanitized.clear();
-		    std::string_view key(key_input.GetDataUnsafe(), key_input.GetSize());
+		    auto key = key_input.view();
 		    std::optional<std::string_view> found;
 		    for (const auto &entry : params) {
 			    if (UrlToolsWellFormed(local_state, entry.first) != key) {
@@ -948,183 +937,167 @@ inline void QueryParamScalarFun(DataChunk &args, ExpressionState &state, Vector 
 			    }
 		    }
 		    if (!found || found->empty()) {
-			    mask.SetInvalid(row);
-			    return string_t();
+			    return std::nullopt;
 		    }
-		    return UrlToolsAddString(result, UrlToolsWellFormed(local_state, *found));
+		    return heap.AddStringUnsafe(UrlToolsWellFormed(local_state, *found));
 	    });
 }
 
-// url_scheme / url_host / url_path / url_query / url_fragment (varchar) -> one component of the URL.
+// url_scheme / url_host / url_path / url_query / url_fragment (url) -> one component of the URL.
 // What they do NOT do is why they exist: one parse, one field read, no query parsing, no map, no
 // struct — the cost of url_components(url, 'raw') without the five fields the caller did not ask for.
 // Each equals that struct's field on every input because both read it through the same function.
 template <UrlStringField GetField>
-inline void UrlStringAccessorFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-
-	UnaryExecutor::ExecuteWithNulls<string_t, string_t>(
-	    args.data[0], result, args.size(), [&](const string_t &input, ValidityMask &mask, idx_t row) {
-		    auto parsed = UrlToolsParseInput(std::string_view(input.GetDataUnsafe(), input.GetSize()), local_state);
+void UrlStringAccessorFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto heap = input.GetResult().GetHeap();
+	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t>(
+	    input, [&](const varchar_t &url) -> std::optional<varchar_t> {
+		    auto parsed = UrlToolsParseInput(url.view(), local_state);
 		    if (!parsed.url) {
-			    mask.SetInvalid(row);
-			    return string_t();
+			    return std::nullopt;
 		    }
 		    auto field = GetField(*parsed.url, parsed.relative);
 		    if (!field) {
-			    mask.SetInvalid(row);
-			    return string_t();
+			    return std::nullopt;
 		    }
-		    return UrlToolsAddString(result, *field);
+		    return heap.AddStringUnsafe(*field);
 	    });
 }
 
-// url_port(varchar) -> USMALLINT. The one accessor whose component is not text; the same NULLs
+// url_port(url) -> USMALLINT. The one accessor whose component is not text; the same NULLs
 // (unparseable input, relative input, no port, the scheme's default port) reach it as one nullopt.
-inline void UrlPortScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-
-	UnaryExecutor::ExecuteWithNulls<string_t, uint16_t>(
-	    args.data[0], result, args.size(), [&](const string_t &input, ValidityMask &mask, idx_t row) -> uint16_t {
-		    auto parsed = UrlToolsParseInput(std::string_view(input.GetDataUnsafe(), input.GetSize()), local_state);
+void UrlPortScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	ScalarExecutor::Execute<std::optional<uint16_t>, varchar_t>(
+	    input, [&](const varchar_t &url) -> std::optional<uint16_t> {
+		    auto parsed = UrlToolsParseInput(url.view(), local_state);
 		    if (!parsed.url) {
-			    mask.SetInvalid(row);
-			    return 0;
+			    return std::nullopt;
 		    }
-		    auto port = UrlPortField(*parsed.url, parsed.relative);
-		    if (!port) {
-			    mask.SetInvalid(row);
-			    return 0;
-		    }
-		    return *port;
+		    return UrlPortField(*parsed.url, parsed.relative);
 	    });
 }
 
-// url_domain(varchar) -> the registrable domain of the URL's host (eTLD+1), the unit "one site" is
+// url_domain(url) -> the registrable domain of the URL's host (eTLD+1), the unit "one site" is
 // counted in: every host under m.ozon.ru and ozon.ru answers ozon.ru. NULL where no such unit
 // exists — an IP literal, a host that IS a public suffix, a single label, a URL that does not parse.
 // The host is the parser's serialization, so an IDN host answers in punycode, the form it stores in.
-inline void UrlDomainScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &local_state = GetUrlToolsLocalState(state);
-
-	UnaryExecutor::ExecuteWithNulls<string_t, string_t>(
-	    args.data[0], result, args.size(), [&](const string_t &input, ValidityMask &mask, idx_t row) {
-		    auto parsed = UrlToolsParseInput(std::string_view(input.GetDataUnsafe(), input.GetSize()), local_state);
+void UrlDomainScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto heap = input.GetResult().GetHeap();
+	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t>(
+	    input, [&](const varchar_t &url) -> std::optional<varchar_t> {
+		    auto parsed = UrlToolsParseInput(url.view(), local_state);
 		    // An address is not a name: there is no suffix to look up and no site to group by. The
 		    // parser has already classified the host, so nothing is re-derived from its text here.
 		    if (!parsed.url || parsed.url->host_type != ada::url_host_type::DEFAULT) {
-			    mask.SetInvalid(row);
-			    return string_t();
+			    return std::nullopt;
 		    }
 		    auto host = UrlHostField(*parsed.url, parsed.relative);
-		    auto domain = host ? UrlToolsRegistrableDomain(*host) : std::nullopt;
+		    auto domain = host ? duckdb::UrlToolsRegistrableDomain(*host) : std::nullopt;
 		    if (!domain) {
-			    mask.SetInvalid(row);
-			    return string_t();
+			    return std::nullopt;
 		    }
-		    return UrlToolsAddString(result, *domain);
+		    return heap.AddStringUnsafe(*domain);
 	    });
 }
 
-static void LoadInternal(ExtensionLoader &loader) {
-	// The result type comes from the bind function, so ANY is the registration-time placeholder
-	// (the struct_extract precedent), and the NULL rows are written by the function itself. Every
-	// arity shares one bind and one execute: the shorter spellings are the defaults of the longer
-	// ones, not separate behavior.
-	auto bind_typed_function = [](vector<LogicalType> arguments, scalar_function_t function,
-	                              bind_scalar_function_t bind) {
-		ScalarFunction typed_function(std::move(arguments), LogicalType::ANY, std::move(function), bind, nullptr,
-		                              nullptr, UrlToolsInitLocalState);
-		typed_function.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
-		return typed_function;
-	};
+// Every function is total over its input — junk yields NULL or an empty map, never an error — so it
+// is declared infallible, which lets DuckDB evaluate it once per storage dictionary value instead of
+// once per row; the caller's errors are all raised at bind. Same input, same answer: consistent.
+ScalarFunction UrlToolsFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
+	auto function = ScalarFunction::Create(factory);
+	function.SetName(name)
+	    .SetExecCallback(exec)
+	    .SetInitCallback(UrlToolsInitLocalState)
+	    .SetStability(FunctionStability::CONSISTENT)
+	    .SetFallibility(FunctionFallibility::INFALLIBLE);
+	return function;
+}
 
-	ScalarFunctionSet url_components_set("url_components");
-	url_components_set.AddFunction(
-	    bind_typed_function({LogicalType::VARCHAR}, UrlComponentsScalarFun, UrlComponentsBind));
-	url_components_set.AddFunction(
-	    bind_typed_function({LogicalType::VARCHAR, LogicalType::VARCHAR}, UrlComponentsScalarFun, UrlComponentsBind));
-	loader.RegisterFunction(url_components_set);
-
-	ScalarFunctionSet query_params_set("query_params");
-	query_params_set.AddFunction(bind_typed_function({LogicalType::VARCHAR}, QueryParamsScalarFun, QueryParamsBind));
-	query_params_set.AddFunction(
-	    bind_typed_function({LogicalType::VARCHAR, LogicalType::VARCHAR}, QueryParamsScalarFun, QueryParamsBind));
-	loader.RegisterFunction(query_params_set);
-
-	ScalarFunctionSet query_params_from_string_set("query_params_from_string");
-	query_params_from_string_set.AddFunction(
-	    bind_typed_function({LogicalType::VARCHAR}, QueryParamsFromStringScalarFun, QueryParamsFromStringBind));
-	query_params_from_string_set.AddFunction(bind_typed_function(
-	    {LogicalType::VARCHAR, LogicalType::VARCHAR}, QueryParamsFromStringScalarFun, QueryParamsFromStringBind));
-	query_params_from_string_set.AddFunction(
-	    bind_typed_function({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                        QueryParamsFromStringScalarFun, QueryParamsFromStringBind));
-	loader.RegisterFunction(query_params_from_string_set);
-
-	ScalarFunctionSet query_params_loose_set("query_params_loose");
-	query_params_loose_set.AddFunction(
-	    bind_typed_function({LogicalType::VARCHAR}, QueryParamsLooseScalarFun, QueryParamsLooseBind));
-	query_params_loose_set.AddFunction(bind_typed_function({LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                                                       QueryParamsLooseScalarFun, QueryParamsLooseBind));
-	loader.RegisterFunction(query_params_loose_set);
-
-	// The scalar result type never varies, but the axis still has to be resolved at bind time: 'all'
-	// has no scalar answer, and that is a caller bug worth reporting before the scan. It also has to
-	// see a NULL axis, which is why NULL handling is the function's own: under DEFAULT handling the
-	// binder folds a call with any constant-NULL argument straight to NULL, and query_values := NULL
-	// would quietly answer NULL instead of failing. NULL url/key rows still yield NULL — the
-	// executor's own NULL handling, not the binder's.
-	auto query_param_function = [](vector<LogicalType> arguments) {
-		ScalarFunction function(std::move(arguments), LogicalType::VARCHAR, QueryParamScalarFun, QueryParamBind,
-		                        nullptr, nullptr, UrlToolsInitLocalState);
-		function.null_handling = FunctionNullHandling::SPECIAL_HANDLING;
-		return function;
-	};
-	ScalarFunctionSet query_param_set("query_param");
-	query_param_set.AddFunction(query_param_function({LogicalType::VARCHAR, LogicalType::VARCHAR}));
-	query_param_set.AddFunction(
-	    query_param_function({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}));
-	loader.RegisterFunction(query_param_set);
-
-	// The accessors have no axis and no bind: their result type is fixed, and NULL input yielding NULL
-	// is exactly the default null handling, so the executor carries it (and the constant-vector
-	// contract) for them.
-	auto accessor_function = [&loader](const char *name, LogicalType return_type, scalar_function_t function) {
-		loader.RegisterFunction(ScalarFunction(name, {LogicalType::VARCHAR}, std::move(return_type),
-		                                       std::move(function), nullptr, nullptr, nullptr, UrlToolsInitLocalState));
-	};
-	accessor_function("url_scheme", LogicalType::VARCHAR, UrlStringAccessorFun<UrlSchemeField>);
-	accessor_function("url_host", LogicalType::VARCHAR, UrlStringAccessorFun<UrlHostField>);
-	accessor_function("url_port", LogicalType::USMALLINT, UrlPortScalarFun);
-	accessor_function("url_path", LogicalType::VARCHAR, UrlStringAccessorFun<UrlPathField>);
-	accessor_function("url_query", LogicalType::VARCHAR, UrlStringAccessorFun<UrlQueryField>);
-	accessor_function("url_fragment", LogicalType::VARCHAR, UrlStringAccessorFun<UrlFragmentField>);
-	accessor_function("url_domain", LogicalType::VARCHAR, UrlDomainScalarFun);
+Value VarcharValue(Factory &factory, const char *text) {
+	return Value::Create(factory, varchar_t(text));
 }
 
 } // namespace
 
-void UrlToolsExtension::Load(ExtensionLoader &loader) {
-	LoadInternal(loader);
-}
-std::string UrlToolsExtension::Name() {
-	return "url_tools";
-}
+DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
+	auto &factory = context.GetFactory();
+	auto varchar = factory.CreateType(LogicalTypeId::VARCHAR);
+	auto any = factory.CreateType(LogicalTypeId::ANY);
 
-std::string UrlToolsExtension::Version() const {
-#ifdef EXT_VERSION_URL_TOOLS
-	return EXT_VERSION_URL_TOOLS;
-#else
-	return "";
-#endif
-}
+	// The functions with an axis or a separator take NULL handling on themselves: under the default the
+	// binder folds a call with a NULL constant argument straight to NULL, so query_values := NULL would
+	// quietly answer NULL instead of failing. A NULL input still yields NULL, written by the function.
+	// Where the result type comes from the axis, ANY is the registration-time placeholder and the
+	// resolve-types callback names the real one.
+	auto url_components = UrlToolsFunction(factory, "url_components", UrlComponentsScalarFun);
+	url_components.SetResolveTypesCallback(ResolveUrlComponentsType)
+	    .SetBindCallback(BindQueryValues<URL_COMPONENTS_AXIS>)
+	    .SetNullHandling(FunctionNullHandling::SPECIAL);
+	url_components.GetSignature()
+	    .AddParameter("url", varchar)
+	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "raw"))
+	    .SetReturnType(any);
+	extension.Register(url_components);
 
-} // namespace duckdb
+	auto query_params = UrlToolsFunction(factory, "query_params", QueryParamsScalarFun);
+	query_params.SetResolveTypesCallback(ResolveQueryParamsMapType<QUERY_PARAMS_AXIS>)
+	    .SetBindCallback(BindQueryValues<QUERY_PARAMS_AXIS>)
+	    .SetNullHandling(FunctionNullHandling::SPECIAL);
+	query_params.GetSignature()
+	    .AddParameter("url", varchar)
+	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "all"))
+	    .SetReturnType(any);
+	extension.Register(query_params);
 
-extern "C" {
+	auto query_params_from_string =
+	    UrlToolsFunction(factory, "query_params_from_string", QueryParamsFromStringScalarFun);
+	query_params_from_string.SetResolveTypesCallback(ResolveQueryParamsMapType<QUERY_PARAMS_FROM_STRING_AXIS>)
+	    .SetBindCallback(BindQueryParamsFromString)
+	    .SetNullHandling(FunctionNullHandling::SPECIAL);
+	query_params_from_string.GetSignature()
+	    .AddParameter("query", varchar)
+	    .AddParameter(SEPARATOR_PARAMETER, varchar, VarcharValue(factory, "&"))
+	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "all"))
+	    .SetReturnType(any);
+	extension.Register(query_params_from_string);
 
-DUCKDB_CPP_EXTENSION_ENTRY(url_tools, loader) {
-	duckdb::LoadInternal(loader);
-}
+	auto query_params_loose = UrlToolsFunction(factory, "query_params_loose", QueryParamsLooseScalarFun);
+	query_params_loose.SetResolveTypesCallback(ResolveQueryParamsMapType<QUERY_PARAMS_LOOSE_AXIS>)
+	    .SetBindCallback(BindQueryValues<QUERY_PARAMS_LOOSE_AXIS>)
+	    .SetNullHandling(FunctionNullHandling::SPECIAL);
+	query_params_loose.GetSignature()
+	    .AddParameter("text", varchar)
+	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "all"))
+	    .SetReturnType(any);
+	extension.Register(query_params_loose);
+
+	// The scalar result type never varies, but the axis still has to be resolved at bind time: 'all' has
+	// no scalar answer, and that is a caller bug worth reporting before the scan.
+	auto query_param = UrlToolsFunction(factory, "query_param", QueryParamScalarFun);
+	query_param.SetBindCallback(BindQueryParam).SetNullHandling(FunctionNullHandling::SPECIAL);
+	query_param.GetSignature()
+	    .AddParameter("url", varchar)
+	    .AddParameter("key", varchar)
+	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "last"))
+	    .SetReturnType(varchar);
+	extension.Register(query_param);
+
+	// The accessors have no axis and no bind: their result type is fixed, and NULL input yielding NULL
+	// is exactly the default null handling.
+	auto usmallint = factory.CreateType(LogicalTypeId::USMALLINT);
+	auto register_accessor = [&](const char *name, ScalarFunction::ExecCallback exec, const LogicalType &return_type) {
+		auto accessor = UrlToolsFunction(factory, name, exec);
+		accessor.GetSignature().AddParameter("url", varchar).SetReturnType(return_type);
+		extension.Register(accessor);
+	};
+	register_accessor("url_scheme", UrlStringAccessorFun<UrlSchemeField>, varchar);
+	register_accessor("url_host", UrlStringAccessorFun<UrlHostField>, varchar);
+	register_accessor("url_port", UrlPortScalarFun, usmallint);
+	register_accessor("url_path", UrlStringAccessorFun<UrlPathField>, varchar);
+	register_accessor("url_query", UrlStringAccessorFun<UrlQueryField>, varchar);
+	register_accessor("url_fragment", UrlStringAccessorFun<UrlFragmentField>, varchar);
+	register_accessor("url_domain", UrlDomainScalarFun, varchar);
 }

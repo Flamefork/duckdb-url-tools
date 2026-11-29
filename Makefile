@@ -8,20 +8,39 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 # sets GEN=ninja in its environment, so ?= leaves CI untouched and only changes the local default.
 GEN ?= ninja
 
+# DuckDB 2.0 versions a build by commit hash unless told its version, and the PyPI duckdb package
+# (the bench harness) does not load a hash-versioned build. CI tells it through DUCKDB_VERSION, which
+# wins over this; a local build of a tagged submodule takes the tag. On an untagged DuckDB commit this
+# stays empty. Recursive, so it reads the DuckDB tree ci-tools builds from (DUCKDB_SRCDIR, set below);
+# --git-dir rather than -C, so a DuckDB tree without its own .git cannot take the tag of a repository above it.
+OVERRIDE_GIT_DESCRIBE ?= $(shell git --git-dir=$(DUCKDB_SRCDIR)/.git tag --points-at HEAD | head -n 1)
+
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
-# extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1) but no runner
-# for its unittest binary, and vector_size_2 below is a build of its own; mirror test_release_internal
-# against each build directory.
+# extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1) but no test target
+# for it, and vector_size_2 below is a build of its own. Both run through the ci-tools RUN_TEST recipe,
+# as test_release does: it calls the runner DuckDB generates next to each unittest binary
+# (build/<type>/test/run, DuckDB's run_tests.py), which spreads the files over worker processes and
+# honours SKIP_TESTS. With CI set the runner retries a failed batch and passes if the retry does, so an
+# intermittent failure under the asserts and sanitizers would pass the gate: --max-retries 0 turns that
+# off. The sanitizer CI jobs run test_debug, so it keeps the caller's arguments and gets the same flag;
+# test_release keeps the runner's retries. test/make/runner_args.py checks the argv each target hands
+# the runner.
+# Vector and chunk verification (sizes, validity, vector types) is a runtime setting since DuckDB 2.0,
+# not a property of the build; the assert and debug builds switch it on with DuckDB's config. The runner
+# works from the duckdb/ directory, so the config path is relative to it.
+CHECKED_RUNNER_ARGS = --max-retries 0 --test-config test/configs/internal_vector_verification.json
 .PHONY: test_relassert test_vector_size_2
+test_relassert test_vector_size_2: override T = $(CHECKED_RUNNER_ARGS) "$(TESTS_BASE_DIRECTORY)*"
+test_debug: override T := $(CHECKED_RUNNER_ARGS) $(T)
 test_relassert test_vector_size_2: test_%:
-	./build/$*/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
+	$(call RUN_TEST,$*)
 
 # The same assert-enabled build with DuckDB's vector size cut from 2048 to 2, as DuckDB's own CI does
 # ("Vector Sizes" in its Main.yml): every chunk then holds at most two rows, so the SQLLogic suite walks
 # what a default-size chunk never reaches on test-sized input — a chunk boundary between rows that share
-# the function's local state, the map writer's ListVector::Reserve growing on almost every row, a
+# the function's local state, the map writer growing its list child on almost every row, a
 # constant or dictionary vector cut at the boundary. Its own build directory, because the vector size is
 # a CMake cache variable: configured into build/relassert, it would stay there for the next plain
 # `make relassert`. jemalloc is off for the reason memcheck turns it off below: on Linux DuckDB allocates
@@ -53,13 +72,15 @@ $(WPT_TARGETS): wpt_%: $(HARNESS_CLI)
 $(PROPERTY_TARGETS): property_%: $(HARNESS_CLI)
 	$(HARNESS_CLI_ENV) uv run --frozen test/property/url_tools_property.py
 
-# Aggregate local pre-PR gate. The legs are recipe steps rather than prerequisites because make runs
+# Aggregate local pre-PR gate; first, a quick check that the test targets hand the runner the arguments
+# above. The legs are recipe steps rather than prerequisites because make runs
 # prerequisites in an unspecified order (and in parallel under -j), while each test leg must run the
 # binary the build leg before it just produced.
 # The relassert leg is not redundant coverage: D_ASSERT is compiled out of `release`, so DuckDB's
 # internal contracts (vector types, validity, string_t lifetimes) hold only there — a
 # constant-vector violation shipped green through this gate once already. On this DuckDB line
-# FORCE_ASSERT also turns on ASan and UBSan by default, so relassert is the local sanitizer leg too.
+# FORCE_ASSERT also turns on ASan and UBSan by default, so relassert is the local sanitizer leg too,
+# and test_relassert switches on vector verification.
 # `debug` would catch the same class at -O0 and an 8 GB build tree; relassert keeps the asserts and
 # the optimizer.
 # The harnesses run here, not only in CI after a push: a named-axis misbind once passed this gate green
@@ -69,6 +90,7 @@ $(PROPERTY_TARGETS): property_%: $(HARNESS_CLI)
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
 .PHONY: verify
 verify:
+	uv run --frozen python test/make/runner_args.py $(MAKE)
 	$(MAKE) release
 	$(MAKE) test
 	$(MAKE) plan_release

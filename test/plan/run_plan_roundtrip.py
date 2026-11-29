@@ -6,12 +6,11 @@ from tempfile import TemporaryDirectory
 
 # Serializing a BOUND plan is the one thing that re-binds a function from arguments the caller never
 # wrote: DuckDB's deserializer re-runs the bind callback on the deserialized children (see
-# FunctionSerializer::Deserialize). Every optional argument in this surface is resolved by its alias,
-# so a re-bind that could not see aliases would read query_params_from_string(qs, query_values :=
-# 'last') as a separator of 'last' — a silently wrong answer with no error anywhere. Aliases DO
-# survive (Expression::Serialize carries one per child), which is why no bind-data Serialize callback
-# is needed; this harness is what holds that up. If DuckDB ever stops carrying them, these cases fail
-# instead of the extension quietly misreading its own arguments.
+# FunctionSerializer::Deserialize). An optional argument is identified by its name, so a re-bind that
+# read an argument on another parameter would turn query_params_from_string(qs, query_values := 'last')
+# into a separator of 'last' — a silently wrong answer with no error anywhere. Both bind passes
+# re-derive the bind data from the arguments, which is why no bind-data Serialize callback is needed;
+# this harness is what holds that up: each argument has to come back on the parameter it was bound to.
 #
 # No SQL statement serializes a bound plan — PRAGMA enable_verification round-trips the PARSED
 # statement and PREPARE keeps the bound plan in memory — so SQLLogic cannot reach this at all.
@@ -26,12 +25,12 @@ SETUP = [
 ]
 
 CASES = [
-    # The alias is the only thing separating the two same-typed optionals of
+    # The name is the only thing separating the two same-typed optionals of
     # query_params_from_string. Lose it and the axis argument becomes the separator.
     ("named axis, column input", "SELECT query_params_from_string(qs, query_values := 'last') AS m FROM t;"),
     ("named axis, constant input", "SELECT query_params_from_string('a=1&a=2&b=3', query_values := 'first') AS m;"),
-    # Named out of order, so losing either alias puts two arguments on one parameter; the ENUM
-    # separator is also cast by the bind, which has to keep its alias.
+    # Named out of order, so losing either name puts two arguments on one parameter; the ENUM
+    # separator is also cast to VARCHAR, which has to keep it on its parameter.
     (
         "both optionals named, reversed, ENUM separator",
         "SELECT query_params_from_string(qs, query_values := 'first', sep := '|'::ENUM ('|')) AS m FROM t;",
@@ -45,8 +44,7 @@ CASES = [
     ("query_params named axis", "SELECT query_params(u, query_values := 'last') AS m FROM t;"),
     ("query_params_loose named axis", "SELECT query_params_loose(u, query_values := 'last') AS m FROM t;"),
     ("query_param named axis", "SELECT query_param(u, 'a', query_values := 'first') AS v FROM t;"),
-    # An argument of another type is cast to VARCHAR, and a cast DuckDB inserts carries no alias: the
-    # bind has to leave the axis a VARCHAR already, under its name.
+    # An argument of another type is cast to VARCHAR by DuckDB; the cast has to stay on the axis.
     (
         "named ENUM axis",
         "SELECT query_params_from_string(qs, query_values := 'last'::ENUM ('last')) AS m FROM t;",

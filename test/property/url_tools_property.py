@@ -488,7 +488,7 @@ def test_query_params_from_string_total(query: str) -> None:
     assert all(isinstance(values, list) and values for values in result.values()), f"'all' is not lists: {result!r}"
 
 
-# The custom-separator overload accepts any non-empty separator and stays total.
+# The custom separator accepts any non-empty separator and stays total.
 @PROPERTY_SETTINGS
 @example(query="k=v1|key2=v2", separator="|")
 @example(query="a=1;;b=2", separator=";;")
