@@ -289,12 +289,12 @@ The build makes these binaries in `./build/release`:
 uv run make verify
 ```
 
-`verify` is the pre-PR gate. It builds and runs the SQLLogic suite two times — one time against `release`, and one time against `relassert` (the same optimized build, with DuckDB's assertions compiled in) — and then does the format check. The second run is not redundant: `release` removes `D_ASSERT`, so only an assert build examines DuckDB's internal contracts (vector types, validity, `string_t` lifetimes). A warm run takes seconds; the first run pays for the extra build.
+`verify` is the pre-PR gate. It builds and runs the SQLLogic suite two times — one time against `release`, and one time against `relassert` (the same optimized build, with DuckDB's assertions compiled in) — runs the three harnesses below against `release`, and then does the format check. The second run is not redundant: `release` removes `D_ASSERT`, so only an assert build examines DuckDB's internal contracts (vector types, validity, `string_t` lifetimes). A warm run takes seconds; the first run pays for the extra build.
 
 > [!NOTE]
 > `make test` alone only runs the test binary that is already built. Without a `release` build before it, it tests a stale build.
 
-Three harnesses are outside the SQLLogic suite (see [test/README.md](test/README.md)):
+Three harnesses are outside the SQLLogic suite (see [test/README.md](test/README.md)). `verify` runs them all, the property harness with 100 examples; run it alone for its default 300:
 
 ```bash
 uv run --frozen test/property/url_tools_property.py   # hypothesis fuzzing of the totality contract

@@ -18,7 +18,8 @@ test_relassert:
 	./build/relassert/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
 
 # Aggregate local pre-PR gate: build and run the SQLLogic suite twice — once against `release`,
-# once against the assert-enabled `relassert` build — then check formatting. The legs are recipe
+# once against the assert-enabled `relassert` build — run the three harnesses SQLLogic cannot stand in
+# for against `release`, then check formatting. The legs are recipe
 # steps rather than prerequisites because make runs prerequisites in an unspecified order (and in
 # parallel under -j), while each test leg must run the binary the build leg before it just produced.
 # The relassert leg is not redundant coverage: D_ASSERT is compiled out of `release`, so DuckDB's
@@ -27,11 +28,21 @@ test_relassert:
 # FORCE_ASSERT also turns on ASan and UBSan by default, so relassert is the local sanitizer leg too.
 # `debug` would catch the same class at -O0 and an 8 GB build tree; relassert keeps the asserts and
 # the optimizer.
+# The harnesses run here, not only in CI after a push: a named-axis misbind once passed this gate green
+# and only the plan round-trip catches it in seconds. Their paths are set to the release build just made:
+# an explicit value wins over whatever a standalone run exported or a uv env file supplies. The property
+# budget is 100 examples, not the harness's default 300, so the gate stays seconds long.
+RELEASE_HARNESS_ENV = URL_TOOLS_PLAN_SERIALIZER=build/release/tools/plan_serializer \
+	URL_TOOLS_DUCKDB_BIN=build/release/duckdb \
+	URL_TOOLS_EXTENSION=build/release/extension/url_tools/url_tools.duckdb_extension
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
 .PHONY: verify
 verify:
 	$(MAKE) release
 	$(MAKE) test
+	$(RELEASE_HARNESS_ENV) uv run --frozen test/plan/run_plan_roundtrip.py
+	$(RELEASE_HARNESS_ENV) uv run --frozen test/wpt/run_wpt_corpus.py
+	$(RELEASE_HARNESS_ENV) URL_TOOLS_PROPERTY_MAX_EXAMPLES=100 uv run --frozen test/property/url_tools_property.py
 	$(MAKE) relassert
 	$(MAKE) test_relassert
 	$(MAKE) format-check

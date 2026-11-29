@@ -13,7 +13,9 @@ uv run make debug && uv run make test_debug   # debug build
 ```
 
 `uv run make verify` is the full pre-PR gate: release and relassert builds, each
-followed by its SQLLogic run, then the formatting checks.
+followed by its SQLLogic run, the plan, WPT and property harnesses against the
+release build (property with 100 examples), then the formatting
+checks.
 
 Each SQLLogic file must start with `# group: [sql]` and `require url_tools`
 (add `require json` for cases that inspect the JSON results with json_*

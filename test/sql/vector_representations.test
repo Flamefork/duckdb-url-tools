@@ -6,17 +6,16 @@ require url_tools
 
 # Scans of Parquet and DuckLake hand a function dictionary vectors, not flat ones, and DuckDB rewrites
 # nested results on their way up; a hand-written path that only ever saw flat vectors breaks there
-# and nowhere else. `debug_verify_vector` forces those shapes in two places:
-# - dictionary_expression and variant_vector rewrite every expression result — the column a function
-#   reads, so its INPUT arrives as a dictionary (or round-tripped through VARIANT). A call with one
-#   non-constant argument, a non-STRUCT result and no declared runtime error is the exception: DuckDB
-#   runs it over the dictionary's values and wraps the answer, so only url_components and the
-#   two-column calls (query_param(u, key), query_params_from_string(q, sep)) read the dictionary
-#   themselves;
-# - dictionary_operator, constant_operator, sequence_operator and nested_shuffle rewrite the chunk at
-#   the root of the plan, so they reach a function's RESULT, never its input within one statement.
-# Each query below is answered first under 'none'; its label then demands the same result, hash for
-# hash, under every other mode.
+# and nowhere else. `debug_verify_vector` forces those shapes. Its expression modes rewrite every
+# expression result (ExpressionExecutor::Verify in duckdb/src/execution/expression_executor.cpp), so
+# they reach a function's input; its operator modes rewrite the chunk at the plan root
+# (duckdb/src/execution/operator/helper/physical_verify_vector.cpp), so they reach results only. A call
+# with one non-constant argument, a non-STRUCT result and no declared error does not read a dictionary
+# that carries an id — dictionary_expression's and storage's do — and passes the size checks there:
+# DuckDB evaluates it over the dictionary's values instead (ExecuteFunctionState and
+# TryExecuteDictionaryExpression in duckdb/src/execution/expression_executor/execute_function.cpp).
+# Each query below is answered first under 'none'; its label then demands the same result under every
+# other mode.
 
 # More than one chunk (STANDARD_VECTOR_SIZE is 2048), so a dictionary or a constant run spans a chunk
 # boundary. Every shape of input sits next to the happy path: repeated keys, empty and valueless
@@ -68,11 +67,10 @@ FROM (
 ----
 true
 
-# A call whose input is a slice of its chunk — the rows one CASE branch selects — reads a dictionary
-# vector itself: the slice of a flat column has no dictionary id, so DuckDB cannot evaluate the call
-# over dictionary values for it, and the one-argument calls the modes below never hand a dictionary
-# meet one here.
-# Every call is compared with its flat answer, row by row.
+# The one-argument calls the modes below evaluate over dictionary values read a dictionary themselves
+# inside a CASE branch: the branch's input is sliced to the rows it selects (ExpressionExecutor::Execute
+# for BoundReferenceExpression, duckdb/src/execution/expression_executor/execute_reference.cpp), and the
+# slice of a flat column has no dictionary id. Every call is compared with its flat answer, row by row.
 statement ok
 CREATE TEMP MACRO answers(u, q) AS struct_pack(
     scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
@@ -85,24 +83,39 @@ CREATE TEMP MACRO answers(u, q) AS struct_pack(
 statement ok
 CREATE TABLE flat AS SELECT i, answers(u, q) AS answers FROM inputs;
 
-query II
-SELECT count(*), count(*) FILTER (sliced.answers IS DISTINCT FROM flat.answers)
-FROM (SELECT i, CASE WHEN i % 3 <> 0 THEN answers(u, q) END AS answers FROM inputs) sliced
+query III
+SELECT count(*),
+       count(*) FILTER (sliced.branch.answers IS DISTINCT FROM flat.answers),
+       count(*) FILTER (sliced.branch.sliced_input)
+FROM (
+    SELECT i,
+           CASE WHEN i % 3 <> 0 THEN struct_pack(
+               answers := answers(u, q),
+               sliced_input := vector_type(u) = 'DICTIONARY_VECTOR' AND vector_type(q) = 'DICTIONARY_VECTOR'
+           ) END AS branch
+    FROM inputs
+) sliced
 JOIN flat USING (i)
 WHERE i % 3 <> 0;
 ----
-2000	0
+2000	0	2000
 
-# A dictionary that comes from storage is an input DuckDB may evaluate a function over whole — every
-# value of the dictionary, not only those the chunk's rows select — unless the call declares it can
-# throw. The empty separator does throw, and here a WHERE has filtered every empty one out: the scan
-# must not fail on a value no row reaches. The file's storage version and the forced compression pin
-# the dictionary: left to itself DuckDB picks the codec, and the newest format has another one.
-statement ok
-ATTACH '__TEST_DIR__/vector_representations.db' AS persisted (STORAGE_VERSION 'v1.0.0');
+# A small storage dictionary may be evaluated over whole, values a WHERE has filtered out included,
+# unless the call declares it can throw (TryExecuteDictionaryExpression, as above). The empty separator
+# does throw, and here a WHERE has filtered every empty one out: the scan must not fail on a value no row
+# reaches. Both string dictionary codecs hand out such dictionaries — Dictionary, which the newest
+# format no longer writes, and DICT_FSST, its default — so the case runs on a file of each. Neither
+# hands one out on every scan (AllowDictionaryScan in
+# duckdb/src/storage/compression/dict_fsst/decompression.cpp scans FSST-only segments flat), and on flat
+# input the case passes without testing anything, so next to it the scan is checked to be such a
+# dictionary.
+foreach storage,compression,codec v1.0.0,dictionary,Dictionary latest,auto,DICT_FSST
 
 statement ok
-SET force_compression='dictionary';
+ATTACH '__TEST_DIR__/vector_representations_${storage}.db' AS persisted (STORAGE_VERSION '${storage}');
+
+statement ok
+SET force_compression='${compression}';
 
 statement ok
 CREATE TABLE persisted.separators AS
@@ -115,22 +128,33 @@ statement ok
 RESET force_compression;
 
 query II
-SELECT DISTINCT compression, (SELECT count(*) FROM persisted.separators WHERE sep = '')
+SELECT bool_and(compression = '${codec}'), (SELECT count(*) FROM persisted.separators WHERE sep = '')
 FROM pragma_storage_info('persisted.separators') WHERE segment_type = 'VARCHAR';
 ----
-Dictionary	41
+true	41
 
-query II
-SELECT count(*) FILTER (cardinality(params) = 2), count(*) FILTER (cardinality(last_params) = 2) FROM (
+# The pair below says it: a vector_type kept off dictionary evaluation by a volatile argument
+# (ExecuteFunctionState) sees a dictionary — a CASE whose branch takes every row hands its input through
+# unsliced (ExpressionExecutor::Execute for BoundCaseExpression, execute_case.cpp) — and a plain
+# vector_type answers FLAT_VECTOR, because it was evaluated over that dictionary's values. A WHERE's slice
+# of flat input is a dictionary too, but one without an id, and the plain call would see it as such.
+query III
+SELECT count(*) FILTER (cardinality(params) = 2), count(*) FILTER (cardinality(last_params) = 2),
+       count(*) FILTER (scanned = 'DICTIONARY_VECTOR' AND evaluated = 'FLAT_VECTOR')
+FROM (
     SELECT query_params_from_string('a=1|b=2', sep) AS params,
-           query_params_from_string('a=1|b=2', sep, 'last') AS last_params
+           query_params_from_string('a=1|b=2', sep, 'last') AS last_params,
+           vector_type(CASE WHEN random() < 2 THEN sep END) AS scanned,
+           vector_type(sep) AS evaluated
     FROM persisted.separators WHERE sep <> ''
 );
 ----
-4055	4055
+4055	4055	4055
 
 statement ok
 DETACH persisted;
+
+endloop
 
 foreach mode none dictionary_expression variant_vector dictionary_operator sequence_operator nested_shuffle
 
@@ -218,8 +242,8 @@ ORDER BY i;
 
 endloop
 
-# constant_operator emits every row as a chunk of its own, copying the whole chunk each time — a cost
-# quadratic in the chunk — and it reaches results only. So it runs apart, over a window of rows, on
+# constant_operator emits every row as a chunk of its own, copying the whole chunk each time
+# (physical_verify_vector.cpp) — a cost quadratic in the chunk — and it reaches results only. So it runs apart, over a window of rows, on
 # one call of each result shape: VARCHAR, USMALLINT, both MAPs and both STRUCTs. The label compares
 # two empty results as equal, so the window is checked to hold rows first.
 query I

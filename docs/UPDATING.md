@@ -21,7 +21,8 @@ When a new DuckDB stable release comes out:
    harness — the one tool that drives DuckDB from Python — unable to load
    `url_tools` at all.
 4. Rebuild and run the full gate: `uv run make verify`.
-5. Run the property harness against the fresh build:
+5. Run the property harness against the fresh build at its default budget —
+   `verify` runs it at 100 examples only:
    `uv run --frozen test/property/url_tools_property.py`.
 6. Run the bench harness once (`uv run --frozen python bench/run_benchmarks.py
    --sizes 100k --runs 1 --filter host`): its correctness gate is what proves
@@ -47,14 +48,15 @@ fresh upstream release and sync `docs/THIRD_PARTY_NOTICES.md`.
 2. Replace `third_party/ada/ada.h` and `third_party/ada/ada.cpp` with the new
    files. The amalgamation also ships `ada_c.h`, which this repo does not use.
 3. Update the ada version in `docs/THIRD_PARTY_NOTICES.md`.
-4. Run `uv run make verify`, then the property harness (see above). ada parses
-   arbitrary untrusted input, so also confirm the Sanitizer CI run on the push
-   is green — it exercises the parser under ASan + UBSan.
-5. Refresh the pinned WPT URL corpus in the same commit (re-fetch
+4. Refresh the pinned WPT URL corpus in the same commit (re-fetch
    `url/resources/urltestdata.json`, update the commit in
-   `docs/THIRD_PARTY_NOTICES.md`) and run `test/wpt/run_wpt_corpus.py`: a new ada
-   may legitimately turn allowlisted cases green, and the runner fails until the
+   `docs/THIRD_PARTY_NOTICES.md`). `verify` runs the WPT runner, and a new ada
+   may legitimately turn allowlisted cases green: the runner fails until the
    stale `KNOWN_ADA_DEVIATIONS` entries are deleted (see `test/README.md`).
+5. Run `uv run make verify`, then the property harness at its default budget
+   (see above). ada parses arbitrary untrusted input, so also confirm the
+   Sanitizer CI run on the push is green — it exercises the parser under
+   ASan + UBSan.
 
 ### Public Suffix List (url_domain)
 
