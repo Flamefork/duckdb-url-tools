@@ -511,8 +511,10 @@ static string ValuesAxisModeList(const ValuesAxis &axis) {
 // index of the argument filling it (INVALID_INDEX when the caller left it out).
 //
 // An alias does not by itself mean the caller wrote a name: a column reference reaches bind
-// carrying its column name, and a column is a legitimate positional separator. Only a foldable
-// argument could have been named, which is why an unrecognized alias is a caller bug exactly there.
+// carrying its column name. An unrecognized alias is therefore a caller bug only on a foldable
+// argument; on a column it may be the column's own name, so the column falls through to its
+// position and is rejected there under the parameter's name — as a second value for a parameter
+// already filled, or by that parameter's own constant check.
 // An unresolved placeholder is neither — it cannot be classified until it has a value, so the bind
 // is deferred to execution time.
 static vector<idx_t> BindNamedArguments(const char *function_name, const vector<unique_ptr<Expression>> &arguments,
@@ -540,30 +542,36 @@ static vector<idx_t> BindNamedArguments(const char *function_name, const vector<
 	return filled_by;
 }
 
-// The axis selects the result type, so it has to be resolved by the binder: a column reference, a
-// NULL, or a name we do not know cannot yield a type and is a caller bug.
+// An argument the binder has to resolve — the axis, which selects the result type, and the
+// separator — is a constant of the call: a column reference or a NULL is a caller bug, loud here.
+// `expected` completes the error messages ("one of 'all', 'first', 'last'").
 //
-// Bind sees the argument before DuckDB's implicit cast to VARCHAR, so an ENUM axis arrives as an
-// ENUM. It is cast here, through the database's casts as DuckDB's own would be, and the argument is
-// replaced by the VARCHAR it names under its alias: left to DuckDB, the cast it inserts carries no
-// alias, and the re-bind of a serialized plan would read a named axis as the optional before it.
-static string BindValuesAxisArgument(ClientContext &context, unique_ptr<Expression> &argument, const ValuesAxis &axis) {
+// Bind sees the argument before DuckDB's implicit cast to VARCHAR, so an ENUM arrives as an ENUM. It
+// is cast here, through the database's casts as DuckDB's own would be, and the argument is replaced
+// by the VARCHAR it names under its alias: left to DuckDB, the cast it inserts carries no alias, and
+// the re-bind of a serialized plan would read a named argument as the optional before it.
+static string BindConstantStringArgument(ClientContext &context, unique_ptr<Expression> &argument,
+                                         const char *function_name, const char *parameter_name,
+                                         const string &expected) {
 	if (argument->HasParameter()) {
 		throw ParameterNotResolvedException();
 	}
 	if (!argument->IsFoldable()) {
-		throw BinderException("%s: %s must be a constant, one of %s", axis.function_name, axis.parameter_name,
-		                      ValuesAxisModeList(axis));
+		throw BinderException("%s: %s must be a constant, %s", function_name, parameter_name, expected);
 	}
-	auto mode_value = ExpressionExecutor::EvaluateScalar(context, *argument).CastAs(context, LogicalType::VARCHAR);
-	if (mode_value.IsNull()) {
-		throw BinderException("%s: %s must not be NULL, expected one of %s", axis.function_name, axis.parameter_name,
-		                      ValuesAxisModeList(axis));
+	auto value = ExpressionExecutor::EvaluateScalar(context, *argument).CastAs(context, LogicalType::VARCHAR);
+	if (value.IsNull()) {
+		throw BinderException("%s: %s must not be NULL, expected %s", function_name, parameter_name, expected);
 	}
 	auto alias = argument->GetAlias();
-	argument = make_uniq<BoundConstantExpression>(mode_value);
+	argument = make_uniq<BoundConstantExpression>(value);
 	argument->SetAlias(std::move(alias));
-	return StringValue::Get(mode_value);
+	return StringValue::Get(value);
+}
+
+static string BindValuesAxisArgument(ClientContext &context, unique_ptr<Expression> &argument, const ValuesAxis &axis) {
+	return BindConstantStringArgument(context, argument, axis.function_name, axis.parameter_name,
+	                                  "one of " + ValuesAxisModeList(axis));
 }
 
 static QueryValuesMode LookupQueryValuesMode(const string &name, const ValuesAxis &axis) {
@@ -636,59 +644,45 @@ static unique_ptr<FunctionData> QueryParamsLooseBind(ClientContext &context, Sca
 	return BindQueryParamsMapMode(context, bound_function, arguments, QUERY_PARAMS_LOOSE_AXIS);
 }
 
-// Which argument carries the separator is decided by the aliases, so the resolution is bind data:
-// query_params_from_string(qs, query_values := 'all') and query_params_from_string(qs, '|') are the
-// same two constants once the names are gone. The names are not gone, though — a bound plan
-// serializes each child's alias with it, so a re-bind sees them again and re-derives this from the
+// Both optionals are resolved here, and the bind data carries their values. A bound plan serializes
+// each child's alias with it, so a re-bind sees the names again and re-derives both from the
 // arguments (test/plan pins it). No Serialize/Deserialize callbacks needed.
 struct QueryParamsFromStringBindData : public FunctionData {
-	QueryParamsFromStringBindData(QueryValuesMode mode, idx_t separator_index)
-	    : mode(mode), separator_index(separator_index) {
+	QueryParamsFromStringBindData(QueryValuesMode mode, string separator)
+	    : mode(mode), separator(std::move(separator)) {
 	}
 
 	QueryValuesMode mode;
-	idx_t separator_index;
+	string separator;
 
 	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<QueryParamsFromStringBindData>(mode, separator_index);
+		return make_uniq<QueryParamsFromStringBindData>(mode, separator);
 	}
 	bool Equals(const FunctionData &other) const override {
 		auto &other_data = other.Cast<QueryParamsFromStringBindData>();
-		return mode == other_data.mode && separator_index == other_data.separator_index;
+		return mode == other_data.mode && separator == other_data.separator;
 	}
 };
 
-// The empty separator is a runtime error, and a call that can raise it has to say so: DuckDB may
-// evaluate a call declared infallible over a whole storage dictionary — values a WHERE has already
-// filtered out included — and an empty separator no row reaches would fail the scan. A string
-// literal is known here, and a non-empty one (or NULL, which answers NULL) cannot raise it — the
-// common '|' keeps DuckDB's evaluation once per dictionary value instead of once per row. Nothing is
-// evaluated: bind runs before the implicit cast to VARCHAR and outside any CASE or TRY around the
-// call, so anything but a bound string constant stays a runtime matter.
-static bool SeparatorMayBeEmpty(const Expression &separator) {
-	if (separator.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-		return true;
-	}
-	auto &value = separator.Cast<BoundConstantExpression>().value;
-	if (value.IsNull()) {
-		return false;
-	}
-	auto type = value.type().id();
-	if (type != LogicalTypeId::VARCHAR && type != LogicalTypeId::STRING_LITERAL) {
-		return true;
-	}
-	return StringValue::Get(value).empty();
-}
-
+// The separator is a constant of the call, so an empty one is a bind error and the function never
+// throws at runtime: DuckDB may then evaluate it once per storage dictionary value instead of once
+// per row.
 static unique_ptr<FunctionData> QueryParamsFromStringBind(ClientContext &context, ScalarFunction &bound_function,
                                                           vector<unique_ptr<Expression>> &arguments) {
-	auto filled_by = BindNamedArguments("query_params_from_string", arguments, 1, {"sep", "query_values"});
-	auto mode = BindOptionalMode(context, arguments, filled_by[1], QUERY_PARAMS_FROM_STRING_AXIS, QueryValuesMode::ALL);
-	bound_function.SetReturnType(QueryParamsMapType(mode));
-	if (filled_by[0] != DConstants::INVALID_INDEX && SeparatorMayBeEmpty(*arguments[filled_by[0]])) {
-		bound_function.SetFallible();
+	const auto &axis = QUERY_PARAMS_FROM_STRING_AXIS;
+	constexpr auto separator_name = "sep";
+	auto filled_by = BindNamedArguments(axis.function_name, arguments, 1, {separator_name, axis.parameter_name});
+	string separator = "&";
+	if (filled_by[0] != DConstants::INVALID_INDEX) {
+		separator = BindConstantStringArgument(context, arguments[filled_by[0]], axis.function_name, separator_name,
+		                                       "a non-empty string");
+		if (separator.empty()) {
+			throw BinderException("%s: %s must not be empty", axis.function_name, separator_name);
+		}
 	}
-	return make_uniq<QueryParamsFromStringBindData>(mode, filled_by[0]);
+	auto mode = BindOptionalMode(context, arguments, filled_by[1], axis, QueryValuesMode::ALL);
+	bound_function.SetReturnType(QueryParamsMapType(mode));
+	return make_uniq<QueryParamsFromStringBindData>(mode, std::move(separator));
 }
 
 static unique_ptr<FunctionData> QueryParamBind(ClientContext &context, ScalarFunction &,
@@ -892,8 +886,7 @@ inline void QueryParamsLooseScalarFun(DataChunk &args, ExpressionState &state, V
 }
 
 // query_params_from_string(varchar [, sep [, values]]) -> MAP from a bare query string (no URL
-// around it); a leading '?' is tolerated. The separator is an ordinary per-row argument — it does
-// not select the result type — and an empty one is a caller bug, loud at runtime.
+// around it); a leading '?' is tolerated. The separator comes from the bind data.
 inline void QueryParamsFromStringScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &local_state = GetUrlToolsLocalState(state);
 	auto &bind_data = state.expr.Cast<BoundFunctionExpression>().bind_info->Cast<QueryParamsFromStringBindData>();
@@ -902,10 +895,7 @@ inline void QueryParamsFromStringScalarFun(DataChunk &args, ExpressionState &sta
 	args.data[0].ToUnifiedFormat(args.size(), input_data);
 	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_data);
 
-	UnifiedVectorFormat separator_data;
-	if (bind_data.separator_index != DConstants::INVALID_INDEX) {
-		args.data[bind_data.separator_index].ToUnifiedFormat(args.size(), separator_data);
-	}
+	std::string_view separator(bind_data.separator);
 
 	UrlToolsWriteMapResult(args, result, bind_data.mode, [&](UrlToolsMapWriter &writer, idx_t row_count) {
 		for (idx_t row = 0; row < row_count; row++) {
@@ -913,19 +903,6 @@ inline void QueryParamsFromStringScalarFun(DataChunk &args, ExpressionState &sta
 			if (!input_data.validity.RowIsValid(input_idx)) {
 				writer.WriteNullRow(row);
 				continue;
-			}
-			std::string_view separator("&");
-			if (bind_data.separator_index != DConstants::INVALID_INDEX) {
-				auto separator_idx = separator_data.sel->get_index(row);
-				if (!separator_data.validity.RowIsValid(separator_idx)) {
-					writer.WriteNullRow(row);
-					continue;
-				}
-				auto &separator_input = UnifiedVectorFormat::GetData<string_t>(separator_data)[separator_idx];
-				separator = std::string_view(separator_input.GetDataUnsafe(), separator_input.GetSize());
-				if (separator.empty()) {
-					throw InvalidInputException("query_params_from_string: separator must not be empty");
-				}
 			}
 			auto &input = inputs[input_idx];
 			auto query = StripLeadingChar(std::string_view(input.GetDataUnsafe(), input.GetSize()), '?');

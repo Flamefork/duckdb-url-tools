@@ -504,16 +504,6 @@ def test_query_params_from_string_separator_total(query: str, separator: str) ->
     assert isinstance(result, dict), f"the custom separator yielded {result!r}"
 
 
-# The one documented loud failure: an empty separator is a caller bug and must
-# raise, not degrade into some implicit default.
-@PROPERTY_SETTINGS
-@given(query=st.text(max_size=40))
-def test_empty_separator_fails_loud(query: str) -> None:
-    result = SESSION.read(f"query_params_from_string({sql_literal(query)}, '')")
-    assert isinstance(result, UrlToolsSession.Errored), f"empty separator did not raise: {result!r}"
-    assert "separator must not be empty" in result.message
-
-
 # Differential oracle: Python's urlencode emits WHATWG-compatible form encoding
 # ('+' for space, %XX for reserved bytes, UTF-8), so decoding its output must
 # reproduce the source dict exactly — empty keys included. An empty VALUE is the one
@@ -543,7 +533,6 @@ PROPERTIES = [
     test_loose_is_conservative,
     test_query_params_from_string_total,
     test_query_params_from_string_separator_total,
-    test_empty_separator_fails_loud,
     test_urlencode_round_trip,
 ]
 

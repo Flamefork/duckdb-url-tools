@@ -161,9 +161,8 @@ SELECT query_params_loose('https://x/?a=1', typo := 'all');
 ----
 Binder Error: query_params_loose: Unknown argument 'typo'
 
-# Which argument is the separator is bind data an alias-free re-bind cannot recover, so it travels
-# with the plan: a prepared statement (bound once, executed later) must not re-read the axis
-# constant as a separator.
+# A prepared statement (bound once, executed later) must not re-read the axis constant as a
+# separator.
 statement ok
 PREPARE named_sep AS SELECT query_params_from_string($1, query_values := 'last');
 
@@ -171,3 +170,18 @@ query I
 EXECUTE named_sep('a=1&b=2&a=3');
 ----
 {a=3, b=2}
+
+# A placeholder separator defers the bind like a placeholder axis: each EXECUTE binds the separator
+# from the actual value, and an empty one fails there.
+statement ok
+PREPARE placeholder_sep AS SELECT query_params_from_string($1, sep := $2, query_values := 'last');
+
+query I
+EXECUTE placeholder_sep('a=1|b=2', '|');
+----
+{a=1, b=2}
+
+statement error
+EXECUTE placeholder_sep('a=1', '');
+----
+Binder Error: query_params_from_string: sep must not be empty

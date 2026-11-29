@@ -65,29 +65,61 @@ SELECT query_params_from_string('a=1||b=2', '||', 'last'),
 ----
 {a=1, b=2}	true
 
-# The separator is an ordinary per-row argument (it does not select the result type), so a column
-# is a legitimate separator — an unnamed second argument is always the separator.
-query I
-SELECT query_params_from_string(qs, sep, 'last') FROM (VALUES ('a=1|b=2', '|'), ('c=3;d=4', ';')) t(qs, sep);
+# The separator is a constant of the call, resolved by the binder like the axis: an ENUM is cast to
+# VARCHAR there, and a column, a NULL or an empty string is a caller bug, loud at bind — by position
+# and by name alike.
+query II
+SELECT query_params_from_string('a=1|b=2', '|'::ENUM ('|'), 'last'),
+       query_params_from_string('a=1;b=2', sep := ';' || '', query_values := 'last');
 ----
-{a=1, b=2}
-{c=3, d=4}
+{a=1, b=2}	{a=1, b=2}
 
-# Empty separator is a usage error — loud at runtime, where the value arrives.
+statement error
+SELECT query_params_from_string(qs, sep, 'last') FROM (VALUES ('a=1|b=2', '|')) t(qs, sep);
+----
+Binder Error: query_params_from_string: sep must be a constant, a non-empty string
+
+statement error
+SELECT query_params_from_string(qs, sep := s) FROM (VALUES ('a=1|b=2', '|')) t(qs, s);
+----
+Binder Error: query_params_from_string: sep must be a constant, a non-empty string
+
 statement error
 SELECT query_params_from_string('a=1', '');
 ----
-Invalid Input Error: query_params_from_string: separator must not be empty
+Binder Error: query_params_from_string: sep must not be empty
 
-# Whether a separator may be empty is decided at bind for literals only; anything else is cast to
-# VARCHAR and evaluated where it runs — an ENUM is a valid separator, and an error in a separator
-# expression stays inside the TRY or the CASE branch that never runs.
-query III
-SELECT query_params_from_string('a=1|b=2', '|'::ENUM ('|'), 'last'),
-       TRY(query_params_from_string('a=1', 'bad'::INTEGER::VARCHAR)),
-       CASE WHEN false THEN query_params_from_string('a=1', 'bad'::INTEGER::VARCHAR) END;
+statement error
+SELECT query_params_from_string('a=1', sep := '');
 ----
-{a=1, b=2}	NULL	NULL
+Binder Error: query_params_from_string: sep must not be empty
+
+foreach null_sep NULL NULL::VARCHAR sep:=NULL sep:=NULL::VARCHAR
+
+statement error
+SELECT query_params_from_string('a=1', ${null_sep});
+----
+Binder Error: query_params_from_string: sep must not be NULL, expected a non-empty string
+
+endloop
+
+# A bind error is not a row's error: TRY around the call does not swallow it, and neither does a CASE
+# branch that never runs — the same as for the axis.
+statement error
+SELECT TRY(query_params_from_string('a=1', ''));
+----
+Binder Error: query_params_from_string: sep must not be empty
+
+statement error
+SELECT CASE WHEN false THEN query_params_from_string('a=1', 'bad'::INTEGER::VARCHAR) END;
+----
+Conversion Error
+
+# A NULL input row still answers NULL under a custom separator.
+query I
+SELECT query_params_from_string(NULL, '|');
+----
+NULL
 
 # The axis, in contrast, selects the result type and is resolved by the binder.
 statement error

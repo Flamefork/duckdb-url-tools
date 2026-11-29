@@ -34,7 +34,12 @@ CASES = [
     # query_params_from_string. Lose it and the axis argument becomes the separator.
     ("named axis, column input", "SELECT query_params_from_string(qs, query_values := 'last') AS m FROM t;"),
     ("named axis, constant input", "SELECT query_params_from_string('a=1&a=2&b=3', query_values := 'first') AS m;"),
-    ("both optionals named", "SELECT query_params_from_string(qs, sep := '|', query_values := 'first') AS m FROM t;"),
+    # Named out of order, so losing either alias puts two arguments on one parameter; the ENUM
+    # separator is also cast by the bind, which has to keep its alias.
+    (
+        "both optionals named, reversed, ENUM separator",
+        "SELECT query_params_from_string(qs, query_values := 'first', sep := '|'::ENUM ('|')) AS m FROM t;",
+    ),
     # The mirror image: an unnamed second argument must stay a separator across the round-trip.
     ("positional separator", "SELECT query_params_from_string(qs, '|') AS m FROM t;"),
     ("positional separator and axis", "SELECT query_params_from_string(qs, '|', 'last') AS m FROM t;"),
@@ -44,8 +49,8 @@ CASES = [
     ("query_params named axis", "SELECT query_params(u, query_values := 'last') AS m FROM t;"),
     ("query_params_loose named axis", "SELECT query_params_loose(u, query_values := 'last') AS m FROM t;"),
     ("query_param named axis", "SELECT query_param(u, 'a', query_values := 'first') AS v FROM t;"),
-    # An axis of another type is cast to VARCHAR, and a cast DuckDB inserts carries no alias: the bind
-    # has to leave the axis a VARCHAR already, under its name.
+    # An argument of another type is cast to VARCHAR, and a cast DuckDB inserts carries no alias: the
+    # bind has to leave the axis a VARCHAR already, under its name.
     (
         "named ENUM axis",
         "SELECT query_params_from_string(qs, query_values := 'last'::ENUM ('last')) AS m FROM t;",

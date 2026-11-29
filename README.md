@@ -230,6 +230,15 @@ SELECT query_params_from_string('wp1=fb_smm|wp2=post+15%2F06', '|', 'last');
 
 A custom separator changes nothing else — the same WHATWG form decoding applies.
 
+The separator is a constant of the call, like `query_values`: a column, a `NULL` or an empty string is rejected when the query is bound, before any row is read.
+
+```sql
+SELECT query_params_from_string(qs, sep) FROM (VALUES ('a=1|b=2', '|')) t(qs, sep);
+-- Binder Error: query_params_from_string: sep must be a constant, a non-empty string
+SELECT query_params_from_string('a=1', '');
+-- Binder Error: query_params_from_string: sep must not be empty
+```
+
 ### `query_params_loose`
 
 `query_params_loose` extracts the parameters of a string that has them but is not a well-formed URL: a single-page-app fragment (`https://shop.ru/#/cart?utm_source=push`), a page title with a query tail (`Заголовок?utm_source=qr`), a bare query string (`utm_source=x&utm_medium=y`). The result is the same `MAP` with the same `query_values` axis as `query_params`. The pair separator is `&`.
