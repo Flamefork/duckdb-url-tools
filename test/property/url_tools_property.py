@@ -226,6 +226,9 @@ url_inputs = st.builds(
 
 QUERY_VALUES_MODES = ("raw", "first", "last", "all")
 PARSED_QUERY_VALUES_MODES = ("first", "last", "all")
+# query_param answers one value, so 'all' is a bind error there.
+POINT_QUERY_VALUES_MODES = ("first", "last")
+separators = st.text(min_size=1, max_size=3)
 
 
 # Totality: url_components never raises in any mode, whatever the input — junk parses
@@ -241,9 +244,10 @@ def test_url_components_total(url: str, mode: str) -> None:
     assert not isinstance(result, UrlToolsSession.Errored), f"url_components errored: {result.message}"
 
 
-# Read one param map as a Python object. The MAP is cast to JSON because that is the one spelling
-# the harness can parse back losslessly; the cast itself is pinned by law 7 below.
-def read_params(expr: str) -> Any:
+# Read one value — a param map, a list of answers — as a Python object. It is cast to JSON because
+# that is the one spelling the harness can parse back losslessly; for a MAP the cast itself is
+# pinned by law 7 below.
+def read_json(expr: str) -> Any:
     text = SESSION.read(f"CAST(({expr}) AS JSON)")
     assert not isinstance(text, UrlToolsSession.Errored), f"{expr} errored: {text.message}"
     return None if text is None else json_loads(text)
@@ -263,9 +267,9 @@ def test_query_values_modes_agree(url: str) -> None:
     literal = sql_literal(url)
     maps: dict[str, Any] = {}
     for mode in PARSED_QUERY_VALUES_MODES:
-        maps[mode] = read_params(f"query_params({literal}, '{mode}')")
+        maps[mode] = read_json(f"query_params({literal}, '{mode}')")
         assert maps[mode] is not None, f"query_params({mode!r}) returned NULL for a non-NULL input"
-        field = read_params(f"(url_components({literal}, '{mode}')).query_params")
+        field = read_json(f"(url_components({literal}, '{mode}')).query_params")
         # An unparseable URL has no component row at all; it still has an (empty) parameter map.
         agrees = field == maps[mode] if field is not None else maps[mode] == {}
         assert agrees, f"query_params({mode!r}) is {maps[mode]!r}, the struct field is {field!r}"
@@ -286,8 +290,8 @@ def test_query_values_modes_agree(url: str) -> None:
 @given(url=url_inputs)
 def test_query_param_agrees_with_the_map(url: str) -> None:
     literal = sql_literal(url)
-    for mode in ("first", "last"):
-        entries = read_params(f"query_params({literal}, '{mode}')")
+    for mode in POINT_QUERY_VALUES_MODES:
+        entries = read_json(f"query_params({literal}, '{mode}')")
         for key in list(entries) + ["url_tools_absent_key"]:
             point = SESSION.read(f"query_param({literal}, {sql_literal(key)}, '{mode}')")
             assert not isinstance(point, UrlToolsSession.Errored), f"query_param errored: {point.message}"
@@ -303,11 +307,9 @@ def test_query_param_agrees_with_the_map(url: str) -> None:
 @example(url="https://example.com/?%FF=1&%FE=2", mode="last")
 @given(url=url_inputs, mode=st.sampled_from(PARSED_QUERY_VALUES_MODES))
 def test_map_keys_are_unique(url: str, mode: str) -> None:
-    keys_text = SESSION.read(f"CAST(map_keys((url_components({sql_literal(url)}, '{mode}')).query_params) AS JSON)")
-    assert not isinstance(keys_text, UrlToolsSession.Errored), f"map_keys errored: {keys_text.message}"
-    if keys_text is None:
+    keys = read_json(f"map_keys((url_components({sql_literal(url)}, '{mode}')).query_params)")
+    if keys is None:
         return
-    keys = json_loads(keys_text)
     assert len(keys) == len(set(keys)), f"duplicate keys in the map: {keys!r}"
 
 
@@ -358,7 +360,7 @@ def test_last_map_matches_v1_json(url: str) -> None:
     map_json = SESSION.read(f"CAST(query_params({literal}, 'last') AS JSON)")
     assert not isinstance(map_json, UrlToolsSession.Errored), f"query_params errored: {map_json.message}"
     assert map_json is not None, "query_params returned NULL for a non-NULL input"
-    every_value = read_params(f"query_params({literal}, 'all')")
+    every_value = read_json(f"query_params({literal}, 'all')")
     v1_json = v1_json_object({key: values[-1] for key, values in every_value.items()})
     assert map_json == v1_json, f"the MAP as JSON is {map_json!r}, v1 wrote {v1_json!r}"
 
@@ -371,8 +373,8 @@ def test_last_map_matches_v1_json(url: str) -> None:
 @given(url=url_inputs)
 def test_raw_query_reparses_to_the_same_params(url: str) -> None:
     literal = sql_literal(url)
-    from_raw = read_params(f"query_params_from_string(url_query({literal}))")
-    direct = read_params(f"query_params({literal})")
+    from_raw = read_json(f"query_params_from_string(url_query({literal}))")
+    direct = read_json(f"query_params({literal})")
     if from_raw is None:
         # url_query was NULL, so there is no query to reparse — the URL does not parse, or it parses
         # and carries none. Either way the parameters of a URL with no query are none.
@@ -445,7 +447,7 @@ def test_domain_is_a_suffix_of_the_host(url: str) -> None:
 @example(url="just some text", mode="all")
 @given(url=url_inputs, mode=st.sampled_from(PARSED_QUERY_VALUES_MODES))
 def test_query_params_loose_total(url: str, mode: str) -> None:
-    result = read_params(f"query_params_loose({sql_literal(url)}, '{mode}')")
+    result = read_json(f"query_params_loose({sql_literal(url)}, '{mode}')")
     assert isinstance(result, dict), f"query_params_loose yielded {result!r}"
 
 
@@ -471,8 +473,8 @@ def test_loose_is_conservative(url: str) -> None:
     if fragment is not None and ("?" in fragment or "=" in fragment):
         return
     for mode in PARSED_QUERY_VALUES_MODES:
-        loose = read_params(f"query_params_loose({literal}, '{mode}')")
-        strict = read_params(f"query_params({literal}, '{mode}')")
+        loose = read_json(f"query_params_loose({literal}, '{mode}')")
+        strict = read_json(f"query_params({literal}, '{mode}')")
         assert loose == strict, f"loose is {loose!r}, query_params({mode!r}) is {strict!r}"
 
 
@@ -486,7 +488,7 @@ def test_loose_is_conservative(url: str) -> None:
 @example(query="=&=&a")
 @given(query=st.one_of(url_flavored_text, st.text(max_size=120)))
 def test_query_params_from_string_total(query: str) -> None:
-    result = read_params(f"query_params_from_string({sql_literal(query)})")
+    result = read_json(f"query_params_from_string({sql_literal(query)})")
     assert isinstance(result, dict), f"query_params_from_string yielded {result!r}"
     assert all(isinstance(values, list) and values for values in result.values()), f"'all' is not lists: {result!r}"
 
@@ -497,10 +499,10 @@ def test_query_params_from_string_total(query: str) -> None:
 @example(query="a=1;;b=2", separator=";;")
 @given(
     query=st.one_of(url_flavored_text, st.text(max_size=120)),
-    separator=st.text(min_size=1, max_size=3),
+    separator=separators,
 )
 def test_query_params_from_string_separator_total(query: str, separator: str) -> None:
-    result = read_params(f"query_params_from_string({sql_literal(query)}, {sql_literal(separator)})")
+    result = read_json(f"query_params_from_string({sql_literal(query)}, {sql_literal(separator)})")
     assert isinstance(result, dict), f"the custom separator yielded {result!r}"
 
 
@@ -515,9 +517,82 @@ def test_query_params_from_string_separator_total(query: str, separator: str) ->
 @given(params=st.dictionaries(st.text(max_size=20), st.text(max_size=20), max_size=8))
 def test_urlencode_round_trip(params: dict[str, str]) -> None:
     encoded = urlencode(params)
-    result = read_params(f"query_params_from_string({sql_literal(encoded)}, '&', 'last')")
+    result = read_json(f"query_params_from_string({sql_literal(encoded)}, '&', 'last')")
     expected = {key: value or None for key, value in params.items()}
     assert result == expected, f"urlencode({params!r}) = {encoded!r} decoded to {result!r}"
+
+
+# Every call shape of the surface: each function, each mode of its axis, positional and named. The
+# input is the `u` column; query_param's key is the `k` column, so the key changes from row to row too.
+AXIS_FUNCTIONS = [
+    ("url_components", "u", QUERY_VALUES_MODES),
+    ("query_params", "u", PARSED_QUERY_VALUES_MODES),
+    ("query_params_loose", "u", PARSED_QUERY_VALUES_MODES),
+    ("query_param", "u, k", POINT_QUERY_VALUES_MODES),
+]
+
+
+def surface_calls(separator: str) -> list[str]:
+    sep = sql_literal(separator)
+    calls = [f"{accessor}(u)" for accessor in URL_ACCESSORS] + ["url_domain(u)"]
+    for function, args, modes in AXIS_FUNCTIONS:
+        calls.append(f"{function}({args})")
+        calls += [f"{function}({args}, '{mode}')" for mode in modes]
+        calls += [f"{function}({args}, query_values := '{mode}')" for mode in modes]
+    calls += [
+        "query_params_from_string(u)",
+        f"query_params_from_string(u, {sep})",
+        f"query_params_from_string(u, sep := {sep})",
+    ]
+    for mode in PARSED_QUERY_VALUES_MODES:
+        calls += [
+            f"query_params_from_string(u, {sep}, '{mode}')",
+            f"query_params_from_string(u, query_values := '{mode}')",
+            f"query_params_from_string(u, sep := {sep}, query_values := '{mode}')",
+        ]
+    return calls
+
+
+# A cell of the batch: a string, or a NULL typed as the column so a batch of NULLs still binds.
+def sql_cell(text: str | None) -> str:
+    return "CAST(NULL AS VARCHAR)" if text is None else sql_literal(text)
+
+
+# Row isolation: a row's answer does not depend on the rows the same scan ran before it. The rows of
+# a chunk share one local state — the collected keys and values, the decoded pairs, the sanitized
+# copies, the relative-URL buffer — and only the clearing between rows keeps one row's leftovers out
+# of the next. Every call runs over the whole batch in one scan (a VALUES list reaches the function as
+# one chunk of a column, so nothing folds into a per-row constant) and is held against the same call
+# on each row alone. All calls share one statement per scan, so an example costs one round trip per
+# row, not one per call. Each answer is compared as its JSON text, not as a parsed object: a parsed
+# object forgets key order and collapses a duplicate key, and both are part of the map contract.
+# NULL rows sit between the others, and the custom separator and the keys are drawn as well.
+@PROPERTY_SETTINGS
+@example(
+    rows=[("https://x/?a=1&a=2&%FF=3", "a"), (None, None), ("/p?b=1#c=2", "b"), ("https://x/", "a")],
+    separator="|",
+)
+@example(rows=[("k=v1|k2=v2|k=v3", "k"), ("Заголовок?utm=1", "utm"), ("", "")], separator="|")
+@example(rows=[("a=1;;b=2;;a=3", None), (None, "a"), ("b=4", "b")], separator=";;")
+@given(
+    rows=st.lists(
+        st.tuples(st.one_of(st.none(), url_inputs), st.one_of(st.none(), st.text(max_size=8))),
+        min_size=2,
+        max_size=6,
+    ),
+    separator=separators,
+)
+def test_rows_are_isolated(rows: list[tuple[str | None, str | None]], separator: str) -> None:
+    calls = surface_calls(separator)
+    every_call = "[" + ", ".join(f"CAST(to_json({call}) AS VARCHAR)" for call in calls) + "]"
+    values = ", ".join(f"({index}, {sql_cell(url)}, {sql_cell(key)})" for index, (url, key) in enumerate(rows))
+    batch = read_json(f"(SELECT list({every_call} ORDER BY i) FROM (VALUES {values}) t(i, u, k))")
+    assert batch is not None, "the batch returned no list"
+    for (url, key), in_batch in zip(rows, batch, strict=True):
+        alone = read_json(f"(SELECT {every_call} FROM (VALUES ({sql_cell(url)}, {sql_cell(key)})) t(u, k))")
+        assert alone is not None, f"{url!r} alone returned no list"
+        for call, batch_text, alone_text in zip(calls, in_batch, alone, strict=True):
+            assert batch_text == alone_text, f"{call} on {url!r} in {rows!r} is {batch_text!r}, alone {alone_text!r}"
 
 
 PROPERTIES = [
@@ -534,6 +609,7 @@ PROPERTIES = [
     test_query_params_from_string_total,
     test_query_params_from_string_separator_total,
     test_urlencode_round_trip,
+    test_rows_are_isolated,
 ]
 
 

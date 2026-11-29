@@ -25,6 +25,18 @@ All url_tools functions are total over arbitrary input: cover junk input,
 NULL input, and empty-string behavior alongside the happy path. For bug fixes,
 add or update a focused SQLLogic case before changing the implementation.
 
+## Vector size 2
+
+```bash
+uv run --frozen make vector_size_2 && uv run --frozen make test_vector_size_2
+```
+
+Builds DuckDB and the extension with `STANDARD_VECTOR_SIZE=2` (assert-enabled, like `relassert`)
+in `build/vector_size_2` and runs the SQLLogic suite there, as DuckDB's own CI does. With two rows
+per chunk, nearly every test row sits next to a chunk boundary: rows sharing local state across
+chunks, the map writer growing its child lists, constant and dictionary vectors cut short. CI runs
+it as its own job in `.github/workflows/Sanitizer.yml`.
+
 ## Property harness (non-SQLLogic)
 
 The totality contract ("junk yields NULL or `{}`, never an error") is enforced
@@ -35,6 +47,11 @@ extension paths; both default to the release build):
 ```bash
 uv run --frozen test/property/url_tools_property.py
 ```
+
+Besides totality and the laws between functions, it holds **row isolation**: every call shape of
+the surface — each function, each mode of its axis, positional and named — gives a row of a
+multi-row scan the same answer as that row alone. The rows of a chunk share the function's local
+state, and only the clearing between rows keeps one row's leftovers out of the next.
 
 `URL_TOOLS_PROPERTY_MAX_EXAMPLES` scales the example budget (default 300). The
 harness runs in CI (`.github/workflows/Sanitizer.yml`) both under sanitizers

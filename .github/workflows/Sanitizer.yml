@@ -46,8 +46,15 @@ jobs:
       CC: clang
       CXX: clang++
       # Leak detection is noisy against the DuckDB runtime; this job targets
-      # memory-safety and UB, not leaks.
-      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+      # memory-safety and UB, not leaks. detect_stack_use_after_return is spelled out
+      # rather than left to the default of whichever clang the runner ships: a view kept
+      # into a returned function's stack is exactly what string_view-heavy glue can do.
+      # max_malloc_fill_size makes ASan fill every new allocation with its garbage
+      # pattern, not only the first 4 KiB, so a read of never-written memory in a large
+      # buffer (a vector's string heap, a reserved child list) yields junk the property
+      # harness sees instead of whatever zeroes the allocator happened to hand back. Those
+      # buffers reach ASan only with jemalloc off: see the build step.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1:max_malloc_fill_size=1073741824
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
 
     steps:
@@ -76,8 +83,11 @@ jobs:
           key: sanitizer-asan-ubsan
           max-size: 1G
 
+      # jemalloc off: on Linux DuckDB allocates its vectors and string heaps through it, and ASan
+      # neither fills nor guards memory it did not allocate itself — an overrun or a never-written
+      # read in a result buffer would pass unseen.
       - name: Build (Debug = ASan + UBSan)
-        run: uv run --frozen make debug
+        run: uv run --frozen make debug EXT_DEBUG_FLAGS=-DENABLE_JEMALLOC=OFF
 
       - name: SQLLogic tests under sanitizers
         run: uv run --frozen make test_debug
@@ -113,7 +123,8 @@ jobs:
     steps:
       - *checkout
 
-      - name: Install build dependencies
+      - &install-ninja
+        name: Install build dependencies
         run: |
           sudo apt-get update -y -qq
           sudo apt-get install -y -qq ninja-build
@@ -133,6 +144,40 @@ jobs:
 
       - name: Property + fuzz harness (release)
         run: uv run --frozen test/property/url_tools_property.py
+
+  # The SQLLogic suite on an assert-enabled build with DuckDB's vector size cut to 2 (`make vector_size_2`,
+  # as DuckDB's own CI does): two rows per chunk put a chunk boundary, a ListVector::Reserve growth and a
+  # constant or dictionary vector cut short under nearly every test row — paths a default-size chunk of
+  # test-sized input never reaches. FORCE_ASSERT keeps DuckDB's vector contracts checked and, on this
+  # DuckDB line, brings ASan and UBSan along. Runs on every event: the suite takes seconds even at this
+  # size, and with ccache warm the build recompiles only the extension.
+  vector-size-2:
+    name: Vector size 2 (linux_amd64)
+    runs-on: ubuntu-latest
+    env:
+      # The sanitizers FORCE_ASSERT brings, set up as in the ASan job: leaks off, abort on the first report.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+
+    steps:
+      - *checkout
+
+      - *install-ninja
+
+      - *setup-uv
+
+      # Distinct key: the vector size is a compile definition, so these objects never match any other
+      # job's.
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: vector-size-2
+          max-size: 1G
+
+      - name: Build (RelWithDebInfo + asserts, STANDARD_VECTOR_SIZE=2)
+        run: uv run --frozen make vector_size_2
+
+      - name: SQLLogic tests at vector size 2
+        run: uv run --frozen make test_vector_size_2
 
   # Valgrind memcheck over the whole SQLLogic suite on a RelWithDebInfo build (`make memcheck`):
   # uninitialized reads in optimized code, which ASan does not detect and the -O0 build may not

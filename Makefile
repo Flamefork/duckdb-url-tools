@@ -12,10 +12,27 @@ GEN ?= ninja
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
 # extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1) but no runner
-# for its unittest binary; mirror test_release_internal against that build directory.
-.PHONY: test_relassert
-test_relassert:
-	./build/relassert/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
+# for its unittest binary, and vector_size_2 below is a build of its own; mirror test_release_internal
+# against each build directory.
+.PHONY: test_relassert test_vector_size_2
+test_relassert test_vector_size_2: test_%:
+	./build/$*/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
+
+# The same assert-enabled build with DuckDB's vector size cut from 2048 to 2, as DuckDB's own CI does
+# ("Vector Sizes" in its Main.yml): every chunk then holds at most two rows, so the SQLLogic suite walks
+# what a default-size chunk never reaches on test-sized input — a chunk boundary between rows that share
+# the function's local state, the map writer's ListVector::Reserve growing on almost every row, a
+# constant or dictionary vector cut at the boundary. Its own build directory, because the vector size is
+# a CMake cache variable: configured into build/relassert, it would stay there for the next plain
+# `make relassert`. jemalloc is off for the reason memcheck turns it off below: on Linux DuckDB allocates
+# its vectors and string heaps through it, out of reach of the ASan that FORCE_ASSERT brings, so an
+# overrun at a chunk boundary would go unseen. It is on the recipe's CMake line, after the caller's
+# EXT_RELEASE_FLAGS, so no flags passed to make bring jemalloc back.
+.PHONY: vector_size_2
+vector_size_2: ${EXTENSION_CONFIG_STEP}
+	mkdir -p build/vector_size_2
+	cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_RELEASE_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=RelWithDebInfo -S $(DUCKDB_SRCDIR) -DFORCE_ASSERT=1 -DSTANDARD_VECTOR_SIZE=2 -DENABLE_JEMALLOC=OFF -B build/vector_size_2
+	cmake --build build/vector_size_2 --config RelWithDebInfo
 
 # Aggregate local pre-PR gate: build and run the SQLLogic suite twice — once against `release`,
 # once against the assert-enabled `relassert` build — run the three harnesses SQLLogic cannot stand in

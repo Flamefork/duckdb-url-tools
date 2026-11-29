@@ -70,6 +70,9 @@ true
 # inside a CASE branch: the branch's input is sliced to the rows it selects (ExpressionExecutor::Execute
 # for BoundReferenceExpression, duckdb/src/execution/expression_executor/execute_reference.cpp), and the
 # slice of a flat column has no dictionary id. Every call is compared with its flat answer, row by row.
+# The third column only confirms the sliced path was taken at all: whether a chunk is sliced depends on
+# whether one of its rows fails the condition, so how many rows see a dictionary is a matter of the
+# vector size (all of them at 2048, half at 2), not of the extension.
 statement ok
 CREATE TEMP MACRO answers(u, q) AS struct_pack(
     scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
@@ -85,7 +88,7 @@ CREATE TABLE flat AS SELECT i, answers(u, q) AS answers FROM inputs;
 query III
 SELECT count(*),
        count(*) FILTER (sliced.branch.answers IS DISTINCT FROM flat.answers),
-       count(*) FILTER (sliced.branch.sliced_input)
+       count(*) FILTER (sliced.branch.sliced_input) > 0
 FROM (
     SELECT i,
            CASE WHEN i % 3 <> 0 THEN struct_pack(
@@ -97,7 +100,7 @@ FROM (
 JOIN flat USING (i)
 WHERE i % 3 <> 0;
 ----
-2000	0	2000
+2000	0	true
 
 foreach mode none dictionary_expression variant_vector dictionary_operator sequence_operator nested_shuffle
 
