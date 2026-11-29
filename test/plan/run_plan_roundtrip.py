@@ -44,6 +44,12 @@ CASES = [
     ("query_params named axis", "SELECT query_params(u, query_values := 'last') AS m FROM t;"),
     ("query_params_loose named axis", "SELECT query_params_loose(u, query_values := 'last') AS m FROM t;"),
     ("query_param named axis", "SELECT query_param(u, 'a', query_values := 'first') AS v FROM t;"),
+    # An axis of another type is cast to VARCHAR, and a cast DuckDB inserts carries no alias: the bind
+    # has to leave the axis a VARCHAR already, under its name.
+    (
+        "named ENUM axis",
+        "SELECT query_params_from_string(qs, query_values := 'last'::ENUM ('last')) AS m FROM t;",
+    ),
 ]
 
 

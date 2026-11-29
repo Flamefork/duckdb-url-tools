@@ -42,6 +42,13 @@ SELECT url_components('https://x/', typo := 'all');
 ----
 Binder Error: url_components: Unknown argument 'typo'
 
+# The axis is read as the VARCHAR it will be cast to: an ENUM spelling of a mode is that mode.
+query II
+SELECT query_params('https://x/?a=1&a=2', 'last'::ENUM ('last')),
+       url_components('https://x/?a=1', query_values := 'all'::ENUM ('all')).query_params;
+----
+{a=2}	{a=[1]}
+
 # Naming the axis does not soften the errors that guard it.
 statement error
 SELECT url_components('https://x/', query_values := 'typo');

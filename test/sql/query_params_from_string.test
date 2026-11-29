@@ -79,6 +79,16 @@ SELECT query_params_from_string('a=1', '');
 ----
 Invalid Input Error: query_params_from_string: separator must not be empty
 
+# Whether a separator may be empty is decided at bind for literals only; anything else is cast to
+# VARCHAR and evaluated where it runs — an ENUM is a valid separator, and an error in a separator
+# expression stays inside the TRY or the CASE branch that never runs.
+query III
+SELECT query_params_from_string('a=1|b=2', '|'::ENUM ('|'), 'last'),
+       TRY(query_params_from_string('a=1', 'bad'::INTEGER::VARCHAR)),
+       CASE WHEN false THEN query_params_from_string('a=1', 'bad'::INTEGER::VARCHAR) END;
+----
+{a=1, b=2}	NULL	NULL
+
 # The axis, in contrast, selects the result type and is resolved by the binder.
 statement error
 SELECT query_params_from_string('a=1', '&', 'bogus');

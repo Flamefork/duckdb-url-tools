@@ -9,6 +9,7 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "ada.h"
 #include "psl_index.hpp"
@@ -541,19 +542,27 @@ static vector<idx_t> BindNamedArguments(const char *function_name, const vector<
 
 // The axis selects the result type, so it has to be resolved by the binder: a column reference, a
 // NULL, or a name we do not know cannot yield a type and is a caller bug.
-static string BindValuesAxisName(ClientContext &context, Expression &argument, const ValuesAxis &axis) {
-	if (argument.HasParameter()) {
+//
+// Bind sees the argument before DuckDB's implicit cast to VARCHAR, so an ENUM axis arrives as an
+// ENUM. It is cast here, through the database's casts as DuckDB's own would be, and the argument is
+// replaced by the VARCHAR it names under its alias: left to DuckDB, the cast it inserts carries no
+// alias, and the re-bind of a serialized plan would read a named axis as the optional before it.
+static string BindValuesAxisName(ClientContext &context, unique_ptr<Expression> &argument, const ValuesAxis &axis) {
+	if (argument->HasParameter()) {
 		throw ParameterNotResolvedException();
 	}
-	if (!argument.IsFoldable()) {
+	if (!argument->IsFoldable()) {
 		throw BinderException("%s: %s must be a constant, one of %s", axis.function_name, axis.parameter_name,
 		                      ValuesAxisModeList(axis));
 	}
-	auto mode_value = ExpressionExecutor::EvaluateScalar(context, argument);
+	auto mode_value = ExpressionExecutor::EvaluateScalar(context, *argument).CastAs(context, LogicalType::VARCHAR);
 	if (mode_value.IsNull()) {
 		throw BinderException("%s: %s must not be NULL, expected one of %s", axis.function_name, axis.parameter_name,
 		                      ValuesAxisModeList(axis));
 	}
+	auto alias = argument->GetAlias();
+	argument = make_uniq<BoundConstantExpression>(mode_value);
+	argument->SetAlias(std::move(alias));
 	return StringValue::Get(mode_value);
 }
 
@@ -567,7 +576,8 @@ static QueryValuesMode LookupQueryValuesMode(const string &name, const ValuesAxi
 	                      ValuesAxisModeList(axis));
 }
 
-static QueryValuesMode BindQueryValuesMode(ClientContext &context, Expression &argument, const ValuesAxis &axis) {
+static QueryValuesMode BindQueryValuesMode(ClientContext &context, unique_ptr<Expression> &argument,
+                                           const ValuesAxis &axis) {
 	return LookupQueryValuesMode(BindValuesAxisName(context, argument, axis), axis);
 }
 
@@ -585,12 +595,12 @@ struct QueryValuesBindData : public FunctionData {
 	}
 };
 
-static QueryValuesMode BindOptionalMode(ClientContext &context, const vector<unique_ptr<Expression>> &arguments,
+static QueryValuesMode BindOptionalMode(ClientContext &context, vector<unique_ptr<Expression>> &arguments,
                                         idx_t argument_index, const ValuesAxis &axis, QueryValuesMode fallback) {
 	if (argument_index == DConstants::INVALID_INDEX) {
 		return fallback;
 	}
-	return BindQueryValuesMode(context, *arguments[argument_index], axis);
+	return BindQueryValuesMode(context, arguments[argument_index], axis);
 }
 
 // The one-argument spelling is the 'raw' mode, bound through the same path so the two are
@@ -648,11 +658,36 @@ struct QueryParamsFromStringBindData : public FunctionData {
 	}
 };
 
+// The empty separator is a runtime error, and a call that can raise it has to say so: DuckDB may
+// evaluate a call declared infallible over a whole storage dictionary — values a WHERE has already
+// filtered out included — and an empty separator no row reaches would fail the scan. A string
+// literal is known here, and a non-empty one (or NULL, which answers NULL) cannot raise it — the
+// common '|' keeps DuckDB's evaluation once per dictionary value instead of once per row. Nothing is
+// evaluated: bind runs before the implicit cast to VARCHAR and outside any CASE or TRY around the
+// call, so anything but a bound string constant stays a runtime matter.
+static bool SeparatorMayBeEmpty(const Expression &separator) {
+	if (separator.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return true;
+	}
+	auto &value = separator.Cast<BoundConstantExpression>().value;
+	if (value.IsNull()) {
+		return false;
+	}
+	auto type = value.type().id();
+	if (type != LogicalTypeId::VARCHAR && type != LogicalTypeId::STRING_LITERAL) {
+		return true;
+	}
+	return StringValue::Get(value).empty();
+}
+
 static unique_ptr<FunctionData> QueryParamsFromStringBind(ClientContext &context, ScalarFunction &bound_function,
                                                           vector<unique_ptr<Expression>> &arguments) {
 	auto filled_by = BindNamedArguments("query_params_from_string", arguments, 1, {"sep", "query_values"});
 	auto mode = BindOptionalMode(context, arguments, filled_by[1], QUERY_PARAMS_FROM_STRING_AXIS, QueryValuesMode::ALL);
 	bound_function.SetReturnType(QueryParamsMapType(mode));
+	if (filled_by[0] != DConstants::INVALID_INDEX && SeparatorMayBeEmpty(*arguments[filled_by[0]])) {
+		bound_function.SetFallible();
+	}
 	return make_uniq<QueryParamsFromStringBindData>(mode, filled_by[0]);
 }
 
@@ -662,7 +697,7 @@ static unique_ptr<FunctionData> QueryParamBind(ClientContext &context, ScalarFun
 	if (filled_by[0] == DConstants::INVALID_INDEX) {
 		return make_uniq<QueryValuesBindData>(QueryValuesMode::LAST);
 	}
-	auto name = BindValuesAxisName(context, *arguments[filled_by[0]], QUERY_PARAM_AXIS);
+	auto name = BindValuesAxisName(context, arguments[filled_by[0]], QUERY_PARAM_AXIS);
 	// 'all' is a legal mode on every map-returning function; a scalar result cannot carry a list, so
 	// name the function that hands one back rather than only listing what is allowed here.
 	if (name == "all") {

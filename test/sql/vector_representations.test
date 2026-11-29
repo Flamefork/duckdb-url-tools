@@ -1,0 +1,246 @@
+# name: test/sql/vector_representations.test
+# description: every function answers the same whatever vector representation its input and its result take
+# group: [sql]
+
+require url_tools
+
+# Scans of Parquet and DuckLake hand a function dictionary vectors, not flat ones, and DuckDB rewrites
+# nested results on their way up; a hand-written path that only ever saw flat vectors breaks there
+# and nowhere else. `debug_verify_vector` forces those shapes in two places:
+# - dictionary_expression and variant_vector rewrite every expression result — the column a function
+#   reads, so its INPUT arrives as a dictionary (or round-tripped through VARIANT). A call with one
+#   non-constant argument, a non-STRUCT result and no declared runtime error is the exception: DuckDB
+#   runs it over the dictionary's values and wraps the answer, so only url_components and the
+#   two-column calls (query_param(u, key), query_params_from_string(q, sep)) read the dictionary
+#   themselves;
+# - dictionary_operator, constant_operator, sequence_operator and nested_shuffle rewrite the chunk at
+#   the root of the plan, so they reach a function's RESULT, never its input within one statement.
+# Each query below is answered first under 'none'; its label then demands the same result, hash for
+# hash, under every other mode.
+
+# More than one chunk (STANDARD_VECTOR_SIZE is 2048), so a dictionary or a constant run spans a chunk
+# boundary. Every shape of input sits next to the happy path: repeated keys, empty and valueless
+# values, ports default and not, fragments with and without parameters, relative input, junk,
+# ill-formed percent-escapes, the empty string and NULL. The i-dependent pieces keep rows distinct,
+# so a value read from the wrong row changes the result.
+statement ok
+CREATE TABLE inputs AS
+SELECT i,
+       replace([
+           'https://user:pw@Sub.Example.co.uk:8443/a/b?x=1&x={i}&y=&flag&z=%E2%9C%93+v#frag',
+           'http://example.com/?a=1&a=2&b={i}#/cart?utm_source=push&a=9',
+           'https://example.com:443/p?{i}',
+           'mailto:a@b',
+           '/relative/path?q={i}&q=2#top',
+           'not a url %%% {i}',
+           '',
+           NULL,
+           'https://[::1]:8080/x?k=v&k={i}',
+           'https://пример.рф/путь?ключ=значение{i}',
+           'https://x/?a=%FF%FE&%C3={i}',
+           '?=1&={i}&x',
+           'page title ?utm_source={i}',
+           'https://192.168.0.1/?ip={i}',
+           '#/spa?tab={i}&tab=last',
+           'ftp://files.example.org/pub/{i}'
+       ][i % 16 + 1], '{i}', i::VARCHAR) AS u,
+       replace(['a=1|a=2|b={i}', '?x={i}|x=|flag', '', NULL, '=v|k=%E2%9C%93+{i}'][i % 5 + 1], '{i}', i::VARCHAR) AS q,
+       ['|', '&', NULL][i % 3 + 1] AS sep,
+       ['x', 'a', 'q', 'k', 'missing', '', NULL][i % 7 + 1] AS key
+FROM range(3000) t(i);
+
+# The baseline the labels pin has to say something: on this input every function answers a value on
+# some rows and NULL (or an empty map) on others. If an edit of the table above collapsed a column to
+# all-NULL, the label comparison would still pass while testing nothing.
+query I
+SELECT bool_and(answered > 0 AND answered < total)
+FROM (
+    SELECT count(*) AS total, unnest([
+        count(url_scheme(u)), count(url_host(u)), count(url_port(u)), count(url_path(u)),
+        count(url_query(u)), count(url_fragment(u)), count(url_domain(u)),
+        count(url_components(u)), count(query_param(u, key)),
+        count(*) FILTER (cardinality(query_params(u)) > 0),
+        count(*) FILTER (cardinality(query_params_loose(u)) > 0),
+        count(*) FILTER (cardinality(query_params_from_string(q, sep)) > 0)
+    ]) AS answered
+    FROM inputs
+);
+----
+true
+
+# A call whose input is a slice of its chunk — the rows one CASE branch selects — reads a dictionary
+# vector itself: the slice of a flat column has no dictionary id, so DuckDB cannot evaluate the call
+# over dictionary values for it, and the one-argument calls the modes below never hand a dictionary
+# meet one here.
+# Every call is compared with its flat answer, row by row.
+statement ok
+CREATE TEMP MACRO answers(u, q) AS struct_pack(
+    scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
+    query := url_query(u), fragment := url_fragment(u), domain := url_domain(u),
+    params := query_params(u), params_last := query_params(u, 'last'),
+    loose := query_params_loose(u), loose_first := query_params_loose(u, query_values := 'first'),
+    from_string := query_params_from_string(q), from_string_first := query_params_from_string(q, '|', 'first')
+);
+
+statement ok
+CREATE TABLE flat AS SELECT i, answers(u, q) AS answers FROM inputs;
+
+query II
+SELECT count(*), count(*) FILTER (sliced.answers IS DISTINCT FROM flat.answers)
+FROM (SELECT i, CASE WHEN i % 3 <> 0 THEN answers(u, q) END AS answers FROM inputs) sliced
+JOIN flat USING (i)
+WHERE i % 3 <> 0;
+----
+2000	0
+
+# A dictionary that comes from storage is an input DuckDB may evaluate a function over whole — every
+# value of the dictionary, not only those the chunk's rows select — unless the call declares it can
+# throw. The empty separator does throw, and here a WHERE has filtered every empty one out: the scan
+# must not fail on a value no row reaches. The file's storage version and the forced compression pin
+# the dictionary: left to itself DuckDB picks the codec, and the newest format has another one.
+statement ok
+ATTACH '__TEST_DIR__/vector_representations.db' AS persisted (STORAGE_VERSION 'v1.0.0');
+
+statement ok
+SET force_compression='dictionary';
+
+statement ok
+CREATE TABLE persisted.separators AS
+SELECT CASE WHEN i % 100 = 0 THEN '' ELSE '|' END AS sep FROM range(4096) t(i);
+
+statement ok
+CHECKPOINT persisted;
+
+statement ok
+RESET force_compression;
+
+query II
+SELECT DISTINCT compression, (SELECT count(*) FROM persisted.separators WHERE sep = '')
+FROM pragma_storage_info('persisted.separators') WHERE segment_type = 'VARCHAR';
+----
+Dictionary	41
+
+query II
+SELECT count(*) FILTER (cardinality(params) = 2), count(*) FILTER (cardinality(last_params) = 2) FROM (
+    SELECT query_params_from_string('a=1|b=2', sep) AS params,
+           query_params_from_string('a=1|b=2', sep, 'last') AS last_params
+    FROM persisted.separators WHERE sep <> ''
+);
+----
+4055	4055
+
+statement ok
+DETACH persisted;
+
+foreach mode none dictionary_expression variant_vector dictionary_operator sequence_operator nested_shuffle
+
+statement ok
+SET debug_verify_vector='${mode}';
+
+query IIIIIIII nosort accessors
+SELECT i, url_scheme(u), url_host(u), url_port(u), url_path(u), url_query(u), url_fragment(u), url_domain(u)
+FROM inputs
+ORDER BY i;
+----
+
+query IIIIII nosort url_components
+SELECT i,
+       url_components(u),
+       url_components(u, 'first'),
+       url_components(u, query_values := 'last'),
+       url_components(u, 'all'),
+       url_components(u, query_values := 'all')
+FROM inputs
+ORDER BY i;
+----
+
+# A field read off the struct and a key read off the map consume the hand-written vectors downstream.
+query IIIII nosort url_components_fields
+SELECT i,
+       (url_components(u)).port,
+       (url_components(u, 'all')).query_params,
+       (url_components(u, 'last')).query_params[key],
+       map_keys((url_components(u, 'first')).query_params)
+FROM inputs
+ORDER BY i;
+----
+
+query IIIIIII nosort query_params
+SELECT i,
+       query_params(u),
+       query_params(u, 'first'),
+       query_params(u, query_values := 'last'),
+       query_params(u, query_values := 'all'),
+       query_params(u, 'last')[key],
+       map_keys(query_params(u))
+FROM inputs
+ORDER BY i;
+----
+
+query IIIIII nosort query_params_loose
+SELECT i,
+       query_params_loose(u),
+       query_params_loose(u, 'first'),
+       query_params_loose(u, query_values := 'last'),
+       query_params_loose(u, query_values := 'all'),
+       query_params_loose(u, 'first')[key]
+FROM inputs
+ORDER BY i;
+----
+
+# The separator is a per-row argument too: a column of it, a constant, and a constant input under a
+# column of separators mix representations within one call.
+query IIIIIIII nosort query_params_from_string
+SELECT i,
+       query_params_from_string(q),
+       query_params_from_string(q, sep),
+       query_params_from_string(q, '|'),
+       query_params_from_string(q, '|', 'first'),
+       query_params_from_string(q, sep := '|', query_values := 'last'),
+       query_params_from_string(q, query_values := 'all'),
+       query_params_from_string('a=1|a=2&b=3', sep)
+FROM inputs
+ORDER BY i;
+----
+
+# The key is a column here, so the url and the key arrive in different shapes; a constant key and a
+# constant url over a column of the other mix them further.
+query IIIIII nosort query_param
+SELECT i,
+       query_param(u, key),
+       query_param(u, key, 'first'),
+       query_param(u, key, query_values := 'last'),
+       query_param(u, 'x'),
+       query_param('https://x/?a=1&a=2&x=3&q=4&k=5', key, query_values := 'first')
+FROM inputs
+ORDER BY i;
+----
+
+endloop
+
+# constant_operator emits every row as a chunk of its own, copying the whole chunk each time — a cost
+# quadratic in the chunk — and it reaches results only. So it runs apart, over a window of rows, on
+# one call of each result shape: VARCHAR, USMALLINT, both MAPs and both STRUCTs. The label compares
+# two empty results as equal, so the window is checked to hold rows first.
+query I
+SELECT count(*) FROM inputs WHERE i < 64;
+----
+64
+
+foreach mode none constant_operator
+
+statement ok
+SET debug_verify_vector='${mode}';
+
+query IIIIIIIII nosort constant_output
+SELECT i, url_host(u), url_port(u), query_params(u, 'last'), query_params_loose(u),
+       query_params_from_string(q, sep), url_components(u), url_components(u, 'all'), query_param(u, key)
+FROM inputs
+WHERE i < 64
+ORDER BY i;
+----
+
+endloop
+
+statement ok
+RESET debug_verify_vector;
