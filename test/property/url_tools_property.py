@@ -16,11 +16,6 @@ from hypothesis import given
 from hypothesis import settings
 from hypothesis import strategies as st
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-BUILD_DIR = REPO_ROOT / "build" / "release"
-DEFAULT_BINARY = BUILD_DIR / "duckdb"
-DEFAULT_EXTENSION = BUILD_DIR / "extension" / "url_tools" / "url_tools.duckdb_extension"
-
 # Statement boundaries are marked by a sentinel SELECT, not a `.print`: the CLI's
 # dot-command output is not ordered against the result renderer, so a `.print`
 # can surface before the preceding query's rows. Routing the marker through the
@@ -186,8 +181,8 @@ def sql_literal(text: str) -> str:
 
 
 SESSION = UrlToolsSession(
-    Path(environ.get("URL_TOOLS_DUCKDB_BIN", str(DEFAULT_BINARY))),
-    Path(environ.get("URL_TOOLS_EXTENSION", str(DEFAULT_EXTENSION))),
+    Path(environ["URL_TOOLS_DUCKDB_BIN"]),
+    Path(environ["URL_TOOLS_EXTENSION"]),
 )
 
 PROPERTY_SETTINGS = settings(

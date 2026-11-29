@@ -93,29 +93,20 @@ jobs:
         run: uv run --frozen make test_debug
 
       - name: Property + fuzz harness under sanitizers
-        env:
-          URL_TOOLS_DUCKDB_BIN: build/debug/duckdb
-          URL_TOOLS_EXTENSION: build/debug/extension/url_tools/url_tools.duckdb_extension
-        run: uv run --frozen test/property/url_tools_property.py
+        run: uv run --frozen make property_debug
 
       - name: WPT URL corpus against url_components
-        env:
-          URL_TOOLS_DUCKDB_BIN: build/debug/duckdb
-          URL_TOOLS_EXTENSION: build/debug/extension/url_tools/url_tools.duckdb_extension
-        run: uv run --frozen test/wpt/run_wpt_corpus.py
+        run: uv run --frozen make wpt_debug
 
       # Every optional argument is resolved by its alias, and a deserialized plan re-runs the bind
       # on children no caller wrote. No SQL statement serializes a bound plan, so SQLLogic cannot
       # reach that re-bind at all — duckdb's own plan_serializer is what does.
       - name: Bound-plan round-trip
-        env:
-          URL_TOOLS_PLAN_SERIALIZER: build/debug/tools/plan_serializer
-        run: uv run --frozen test/plan/run_plan_roundtrip.py
+        run: uv run --frozen make plan_debug
 
   # The property harness against an optimized, uninstrumented build: the optimizer lays out checks
   # and buffers differently from the -O0 sanitizer build, so a totality break can surface in one and
-  # not the other. Cheap enough for every event. The plain release build (default toolchain, gcc) is
-  # where the harness looks by default, so it needs no paths.
+  # not the other. Cheap enough for every event.
   release-fuzz:
     name: Release fuzz (linux_amd64)
     runs-on: ubuntu-latest
@@ -143,7 +134,7 @@ jobs:
         run: uv run --frozen make release
 
       - name: Property + fuzz harness (release)
-        run: uv run --frozen test/property/url_tools_property.py
+        run: uv run --frozen make property_release
 
   # The SQLLogic suite on an assert-enabled build with DuckDB's vector size cut to 2 (`make vector_size_2`,
   # as DuckDB's own CI does): two rows per chunk put a chunk boundary, a ListVector::Reserve growth and a

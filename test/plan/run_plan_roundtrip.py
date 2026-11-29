@@ -4,10 +4,6 @@ from subprocess import run as subprocess_run
 from sys import stderr
 from tempfile import TemporaryDirectory
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-BUILD_DIR = REPO_ROOT / "build" / "release"
-DEFAULT_SERIALIZER = BUILD_DIR / "tools" / "plan_serializer"
-
 # Serializing a BOUND plan is the one thing that re-binds a function from arguments the caller never
 # wrote: DuckDB's deserializer re-runs the bind callback on the deserialized children (see
 # FunctionSerializer::Deserialize). Every optional argument in this surface is resolved by its alias,
@@ -75,9 +71,7 @@ def roundtrip(serializer: Path, work_dir: Path, name: str, statement: str) -> st
 
 
 def main() -> int:
-    serializer = Path(environ.get("URL_TOOLS_PLAN_SERIALIZER", DEFAULT_SERIALIZER))
-    if not serializer.exists():
-        raise SystemExit(f"plan_serializer not found at {serializer} (build it with `uv run make release`)")
+    serializer = Path(environ["URL_TOOLS_PLAN_SERIALIZER"])
 
     with TemporaryDirectory() as temp_dir:
         failures = [

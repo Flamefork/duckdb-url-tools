@@ -6,10 +6,6 @@ from re import compile as re_compile
 from subprocess import run as subprocess_run
 from sys import stderr
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-BUILD_DIR = REPO_ROOT / "build" / "release"
-DEFAULT_BINARY = BUILD_DIR / "duckdb"
-DEFAULT_EXTENSION = BUILD_DIR / "extension" / "url_tools" / "url_tools.duckdb_extension"
 CORPUS = Path(__file__).resolve().parent / "urltestdata.json"
 
 # Split on (and keep) the bytes the CLI's line reader may swallow — see sql_literal.
@@ -129,8 +125,8 @@ def deviations_for(case: dict, components: dict | None) -> list[tuple]:
 
 def main() -> int:
     kept, skipped = select_cases(json_loads(CORPUS.read_text(encoding="utf-8")))
-    binary = Path(environ.get("URL_TOOLS_DUCKDB_BIN", str(DEFAULT_BINARY)))
-    extension = Path(environ.get("URL_TOOLS_EXTENSION", str(DEFAULT_EXTENSION)))
+    binary = Path(environ["URL_TOOLS_DUCKDB_BIN"])
+    extension = Path(environ["URL_TOOLS_EXTENSION"])
 
     results = run_url_components([case["input"] for case in kept], binary, extension)
 

@@ -23,7 +23,7 @@ When a new DuckDB stable release comes out:
 4. Rebuild and run the full gate: `uv run make verify`.
 5. Run the property harness against the fresh build at its default budget —
    `verify` runs it at 100 examples only:
-   `uv run --frozen test/property/url_tools_property.py`.
+   `uv run make property_release`.
 6. Run the bench harness once (`uv run --frozen python bench/run_benchmarks.py
    --sizes 100k --runs 1 --filter host`): its correctness gate is what proves
    the new package and the new binary actually agree.

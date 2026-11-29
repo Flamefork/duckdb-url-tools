@@ -306,10 +306,12 @@ uv run make verify
 Three harnesses are outside the SQLLogic suite (see [test/README.md](test/README.md)). `verify` runs them all, the property harness with 100 examples; run it alone for its default 300:
 
 ```bash
-uv run --frozen test/property/url_tools_property.py   # hypothesis fuzzing of the totality contract
-uv run --frozen test/wpt/run_wpt_corpus.py            # the WHATWG conformance corpus
-uv run --frozen test/plan/run_plan_roundtrip.py       # bound-plan serialization round-trip
+uv run make property_release   # hypothesis fuzzing of the totality contract
+uv run make wpt_release        # the WHATWG conformance corpus
+uv run make plan_release       # bound-plan serialization round-trip
 ```
+
+Each target runs its harness against a build that already exists — a missing build stops make, naming the missing file; replace `release` with `debug` or `relassert` to test another build.
 
 The property harness fuzzes the totality contract ("junk gives `NULL` or an empty map, never an error"). The WPT corpus pins `url_components` to the browser-vendor conformance suite. The plan round trip protects the named-argument spelling, which requires that aliases survive a re-bind.
 

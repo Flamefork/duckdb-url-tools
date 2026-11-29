@@ -12,10 +12,9 @@ uv run make release && uv run make test       # release build
 uv run make debug && uv run make test_debug   # debug build
 ```
 
-`uv run make verify` is the full pre-PR gate: release and relassert builds, each
-followed by its SQLLogic run, the plan, WPT and property harnesses against the
-release build (property with 100 examples), then the formatting
-checks.
+`uv run make verify` is the full pre-PR gate; what it runs and why, and how to run
+each harness below against another build, is in [Tests](../README.md#tests) of the
+main README.
 
 Each SQLLogic file must start with `# group: [sql]` and `require url_tools`
 (add `require json` for cases that inspect the JSON results with json_*
@@ -40,12 +39,10 @@ it as its own job in `.github/workflows/Sanitizer.yml`.
 ## Property harness (non-SQLLogic)
 
 The totality contract ("junk yields NULL or `{}`, never an error") is enforced
-by a hypothesis property/fuzz harness that drives the built CLI
-(`URL_TOOLS_DUCKDB_BIN` / `URL_TOOLS_EXTENSION` override the binary and
-extension paths; both default to the release build):
+by a hypothesis property/fuzz harness that drives the built CLI:
 
 ```bash
-uv run --frozen test/property/url_tools_property.py
+uv run make property_release
 ```
 
 Besides totality and the laws between functions, it holds **row isolation**: every call shape of
@@ -61,7 +58,7 @@ run, a deep sweep weekly.
 ## Bound-plan round-trip (non-SQLLogic)
 
 ```bash
-uv run --frozen test/plan/run_plan_roundtrip.py
+uv run make plan_release
 ```
 
 Every optional argument in this surface is resolved by its **alias**
@@ -83,8 +80,7 @@ the *parsed* statement and `PREPARE` keeps the bound plan in memory — so SQLLo
 cannot reach this path at all. `duckdb/tools/plan_serializer` can, and the harness
 drives it: it plans the last statement, writes the bound plan out, reads it back,
 executes the deserialized plan and compares it against executing the statement
-directly. `URL_TOOLS_PLAN_SERIALIZER` overrides the tool path (defaults to the
-release build).
+directly.
 
 Cases use a **column** input where they can: a constant one folds away in any
 pipeline that optimizes before it serializes, taking the function expression out of
@@ -102,12 +98,10 @@ Refreshing the corpus is a deliberate act, not an automatic one; see
 `docs/UPDATING.md`.
 
 ```bash
-uv run --frozen test/wpt/run_wpt_corpus.py
+uv run make wpt_release
 ```
 
-`URL_TOOLS_DUCKDB_BIN` / `URL_TOOLS_EXTENSION` override the binary and extension
-paths (both default to the release build), as in the property harness. The runner
-also runs under sanitizers in CI.
+The runner also runs under sanitizers in CI.
 
 **Case selection** — a corpus entry is compared only if it is a case (not a
 section-comment string), has no `base` (`url_components` resolves no base URL),

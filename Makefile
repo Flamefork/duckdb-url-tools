@@ -34,11 +34,28 @@ vector_size_2: ${EXTENSION_CONFIG_STEP}
 	cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_RELEASE_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=RelWithDebInfo -S $(DUCKDB_SRCDIR) -DFORCE_ASSERT=1 -DSTANDARD_VECTOR_SIZE=2 -DENABLE_JEMALLOC=OFF -B build/vector_size_2
 	cmake --build build/vector_size_2 --config RelWithDebInfo
 
-# Aggregate local pre-PR gate: build and run the SQLLogic suite twice — once against `release`,
-# once against the assert-enabled `relassert` build — run the three harnesses SQLLogic cannot stand in
-# for against `release`, then check formatting. The legs are recipe
-# steps rather than prerequisites because make runs prerequisites in an unspecified order (and in
-# parallel under -j), while each test leg must run the binary the build leg before it just produced.
+# The plan, WPT and property harnesses by build name, as test_% above: `make wpt_debug` runs the WPT
+# corpus against build/debug. Each recipe hands its harness the paths of its own build, so a path
+# exported for a by-hand run of a harness never redirects a target; the rest of the caller's
+# environment (property budget, sanitizer options) passes through. The build files are prerequisites:
+# a missing build stops make, naming the file, before the harness starts.
+HARNESS_BUILDS = release debug relassert
+HARNESS_CLI = build/%/duckdb build/%/extension/$(EXT_NAME)/$(EXT_NAME).duckdb_extension
+HARNESS_CLI_ENV = URL_TOOLS_DUCKDB_BIN=$(word 1,$^) URL_TOOLS_EXTENSION=$(word 2,$^)
+PLAN_TARGETS = $(addprefix plan_,$(HARNESS_BUILDS))
+WPT_TARGETS = $(addprefix wpt_,$(HARNESS_BUILDS))
+PROPERTY_TARGETS = $(addprefix property_,$(HARNESS_BUILDS))
+.PHONY: $(PLAN_TARGETS) $(WPT_TARGETS) $(PROPERTY_TARGETS)
+$(PLAN_TARGETS): plan_%: build/%/tools/plan_serializer
+	URL_TOOLS_PLAN_SERIALIZER=$< uv run --frozen test/plan/run_plan_roundtrip.py
+$(WPT_TARGETS): wpt_%: $(HARNESS_CLI)
+	$(HARNESS_CLI_ENV) uv run --frozen test/wpt/run_wpt_corpus.py
+$(PROPERTY_TARGETS): property_%: $(HARNESS_CLI)
+	$(HARNESS_CLI_ENV) uv run --frozen test/property/url_tools_property.py
+
+# Aggregate local pre-PR gate. The legs are recipe steps rather than prerequisites because make runs
+# prerequisites in an unspecified order (and in parallel under -j), while each test leg must run the
+# binary the build leg before it just produced.
 # The relassert leg is not redundant coverage: D_ASSERT is compiled out of `release`, so DuckDB's
 # internal contracts (vector types, validity, string_t lifetimes) hold only there — a
 # constant-vector violation shipped green through this gate once already. On this DuckDB line
@@ -46,20 +63,17 @@ vector_size_2: ${EXTENSION_CONFIG_STEP}
 # `debug` would catch the same class at -O0 and an 8 GB build tree; relassert keeps the asserts and
 # the optimizer.
 # The harnesses run here, not only in CI after a push: a named-axis misbind once passed this gate green
-# and only the plan round-trip catches it in seconds. Their paths are set to the release build just made:
-# an explicit value wins over whatever a standalone run exported or a uv env file supplies. The property
-# budget is 100 examples, not the harness's default 300, so the gate stays seconds long.
-RELEASE_HARNESS_ENV = URL_TOOLS_PLAN_SERIALIZER=build/release/tools/plan_serializer \
-	URL_TOOLS_DUCKDB_BIN=build/release/duckdb \
-	URL_TOOLS_EXTENSION=build/release/extension/url_tools/url_tools.duckdb_extension
+# and only the plan round-trip catches it in seconds. The property budget is 100 examples, not the
+# harness's default 300, so the gate stays seconds long; it goes on the sub-make's command line, which
+# a budget given on the caller's make command line cannot override.
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
 .PHONY: verify
 verify:
 	$(MAKE) release
 	$(MAKE) test
-	$(RELEASE_HARNESS_ENV) uv run --frozen test/plan/run_plan_roundtrip.py
-	$(RELEASE_HARNESS_ENV) uv run --frozen test/wpt/run_wpt_corpus.py
-	$(RELEASE_HARNESS_ENV) URL_TOOLS_PROPERTY_MAX_EXAMPLES=100 uv run --frozen test/property/url_tools_property.py
+	$(MAKE) plan_release
+	$(MAKE) wpt_release
+	$(MAKE) property_release URL_TOOLS_PROPERTY_MAX_EXAMPLES=100
 	$(MAKE) relassert
 	$(MAKE) test_relassert
 	$(MAKE) format-check
