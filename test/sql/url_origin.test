@@ -1,0 +1,31 @@
+# name: test/sql/url_origin.test
+# description: url_origin hands back the WHATWG origin of a URL, NULL where the URL has none
+# group: [sql]
+
+require url_tools
+
+# scheme://host[:port], lowercased, the scheme's default port dropped; path, query and fragment gone.
+query III
+SELECT url_origin('https://Ex.com:8443/p?q'), url_origin('https://ex.com:443/p'), url_origin('http://[::1]:8080/');
+----
+https://ex.com:8443	https://ex.com	http://[::1]:8080
+
+# A blob URL over http or https has the origin of the URL inside it; any other blob URL has none.
+query III
+SELECT url_origin('blob:https://a.com/x'), url_origin('blob:ftp://a.com/x'), url_origin('blob:file:///x');
+----
+https://a.com	NULL	NULL
+
+# WHATWG gives an opaque origin to non-special schemes, file and data URLs: no origin to hand back.
+query IIII
+SELECT url_origin('myapp://open?screen=cart'), url_origin('mailto:a@b'), url_origin('file:///x'),
+       url_origin('data:text/plain,x');
+----
+NULL	NULL	NULL	NULL
+
+# Totality: relative, junk, empty and NULL input answer NULL, never an error.
+query IIIIII
+SELECT url_origin('/a/b'), url_origin('//ex.com/p'), url_origin('not a url'), url_origin('http://[invalid'),
+       url_origin(''), url_origin(NULL);
+----
+NULL	NULL	NULL	NULL	NULL	NULL

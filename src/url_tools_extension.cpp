@@ -114,6 +114,10 @@ struct UrlToolsLocalState {
 	// holds views into these strings while more are still being appended.
 	std::deque<std::string> sanitized;
 	std::string url_buffer;
+	// url_normalize's last base and its parse. A base repeats down its column — a constant, the page of a run of
+	// links — so it is parsed once per run of equal values, not once per row.
+	std::string base;
+	std::optional<ada::result<ada::url_aggregator>> base_url;
 };
 
 void UrlToolsInitLocalState(ScalarFunction::InitInput &input) {
@@ -483,6 +487,9 @@ void UrlToolsWriteQueryParamsMap(UrlToolsMapWriter &writer, idx_t row, std::stri
 	UrlToolsClearQueryParams(local_state);
 }
 
+// The placeholder scheme a relative input is parsed under; a serialization of that input drops it again.
+constexpr std::string_view RELATIVE_PLACEHOLDER = "relative:";
+
 // Shared URL-input handling: absolute URLs of any scheme parse as-is; a single
 // leading slash is a relative path (raw URL logs often carry bare paths), parsed
 // via a placeholder scheme; a double slash is a protocol-relative URL, which is
@@ -492,12 +499,18 @@ struct UrlToolsParsedInput {
 	bool relative;
 };
 
+// Whether a '/'-input is a path or a protocol-relative URL, ada decides: it drops an ASCII tab or newline
+// anywhere in the input before it parses (WHATWG), so '/\t/host/p' is '//host/p'. A '/'-input that the
+// placeholder scheme gives an authority is protocol-relative: unparseable, as any input without a scheme.
 UrlToolsParsedInput UrlToolsParseInput(std::string_view raw, UrlToolsLocalState &local_state) {
-	auto relative = !raw.empty() && raw.front() == '/' && !(raw.size() >= 2 && raw[1] == '/');
-	if (relative) {
-		local_state.url_buffer.assign("relative:");
+	if (!raw.empty() && raw.front() == '/') {
+		local_state.url_buffer.assign(RELATIVE_PLACEHOLDER);
 		local_state.url_buffer.append(raw);
-		return {ada::parse<ada::url_aggregator>(local_state.url_buffer), true};
+		auto url = ada::parse<ada::url_aggregator>(local_state.url_buffer);
+		if (url && url->has_hostname()) {
+			return {tl::unexpected(ada::errors::type_error), false};
+		}
+		return {std::move(url), true};
 	}
 	return {ada::parse<ada::url_aggregator>(raw), false};
 }
@@ -1136,16 +1149,88 @@ void UrlDomainScalarFun(ScalarFunction::ExecInput &input) {
 	    });
 }
 
+// A base is a WHATWG base URL: when it does not parse on its own, its failure is the row's.
+ada::result<ada::url_aggregator> UrlToolsParseAgainstBase(std::string_view url, std::string_view base,
+                                                          UrlToolsLocalState &local_state) {
+	if (!local_state.base_url || local_state.base != base) {
+		local_state.base.assign(base);
+		local_state.base_url = ada::parse<ada::url_aggregator>(base);
+	}
+	auto &base_url = *local_state.base_url;
+	if (!base_url) {
+		return base_url;
+	}
+	return ada::parse<ada::url_aggregator>(url, &*base_url);
+}
+
+// url_normalize(url [, base]) -> the WHATWG serialization of the URL, resolved against the base when there
+// is one (docs/adr/0002-analytics-url-model.md). A NULL base is no base: the optional argument is one
+// signature's parameter with a NULL default, so an omitted base and a NULL one are the same call. Without a
+// base a relative input normalizes as the path UrlToolsParseInput reads it as; with one, the base is a
+// WHATWG base URL — absolute, so a relative base does not parse and the row is NULL. An empty query or
+// fragment is no component, as everywhere in the extension, so its '?' or '#' is dropped, the way the
+// WHATWG setters drop it.
+void UrlNormalizeScalarFun(ScalarFunction::ExecInput &input) {
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto heap = input.GetResult().GetHeap();
+	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t, std::optional<varchar_t>>(
+	    input, [&](const varchar_t &url, const std::optional<varchar_t> &base) -> std::optional<varchar_t> {
+		    auto parsed =
+		        base ? UrlToolsParsedInput {UrlToolsParseAgainstBase(url.view(), base->view(), local_state), false}
+		             : UrlToolsParseInput(url.view(), local_state);
+		    if (!parsed.url) {
+			    return std::nullopt;
+		    }
+		    if (parsed.url->has_search() && parsed.url->get_search().empty()) {
+			    parsed.url->set_search("");
+		    }
+		    if (parsed.url->has_hash() && parsed.url->get_hash().empty()) {
+			    parsed.url->set_hash("");
+		    }
+		    auto href = parsed.url->get_href();
+		    if (parsed.relative) {
+			    href.remove_prefix(RELATIVE_PLACEHOLDER.size());
+		    }
+		    return heap.AddStringUnsafe(href);
+	    });
+}
+
+// url_origin(url) -> the WHATWG origin, scheme://host[:port]. ada spells an opaque origin — a non-special
+// scheme other than blob over http or https, whose origin is the origin of the URL inside it; file; data — as
+// the string "null"; the extension answers NULL there. A relative input has no origin, so it is parsed as
+// WHATWG parses it, without UrlToolsParseInput's path reading: with no scheme and no base, it does not parse.
+void UrlOriginScalarFun(ScalarFunction::ExecInput &input) {
+	auto heap = input.GetResult().GetHeap();
+	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t>(
+	    input, [&](const varchar_t &url) -> std::optional<varchar_t> {
+		    auto parsed = ada::parse<ada::url_aggregator>(url.view());
+		    if (!parsed) {
+			    return std::nullopt;
+		    }
+		    auto origin = parsed->get_origin();
+		    if (origin == "null") {
+			    return std::nullopt;
+		    }
+		    return heap.AddStringUnsafe(origin);
+	    });
+}
+
 // Every function is total over its input — junk yields NULL or an empty map, never an error — so it
 // is declared infallible, which lets DuckDB evaluate it once per storage dictionary value instead of
 // once per row; the caller's errors are all raised at bind. Same input, same answer: consistent.
-ScalarFunction UrlToolsFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
+ScalarFunction UrlToolsStatelessFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
 	auto function = ScalarFunction::Create(factory);
 	function.SetName(name)
 	    .SetExecCallback(exec)
-	    .SetInitCallback(UrlToolsInitLocalState)
 	    .SetStability(FunctionStability::CONSISTENT)
 	    .SetFallibility(FunctionFallibility::INFALLIBLE);
+	return function;
+}
+
+// A function that reads its input through UrlToolsParseInput or collects query parameters keeps a local state.
+ScalarFunction UrlToolsFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
+	auto function = UrlToolsStatelessFunction(factory, name, exec);
+	function.SetInitCallback(UrlToolsInitLocalState);
 	return function;
 }
 
@@ -1254,4 +1339,19 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	register_accessor("url_host", UrlStringAccessorFun<UrlHostField, false>, varchar);
 	register_accessor("url_port", UrlPortScalarFun, usmallint);
 	register_accessor("url_domain", UrlDomainScalarFun, varchar);
+
+	// url_origin reads its input as WHATWG does, without UrlToolsParseInput, so it keeps no local state.
+	auto url_origin = UrlToolsStatelessFunction(factory, "url_origin", UrlOriginScalarFun);
+	url_origin.GetSignature().AddParameter("url", varchar).SetReturnType(varchar);
+	extension.Register(url_origin);
+
+	// The base is a value of the row, and a NULL one is no base: the function sees NULL arguments itself, or the
+	// binder would fold a call without a base, which carries the NULL default, straight to NULL.
+	auto url_normalize = UrlToolsFunction(factory, "url_normalize", UrlNormalizeScalarFun);
+	url_normalize.SetNullHandling(FunctionNullHandling::SPECIAL);
+	url_normalize.GetSignature()
+	    .AddParameter("url", varchar)
+	    .AddParameter("base", varchar, Value::CreateNull(factory, varchar))
+	    .SetReturnType(varchar);
+	extension.Register(url_normalize);
 }

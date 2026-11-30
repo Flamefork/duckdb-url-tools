@@ -122,6 +122,11 @@ Parse a URL:
 - [`verbatim_path_schemes`](#verbatim-path-schemes) — schemes whose tail after the host is text, not a URL path.
 - [`url_domain(url)`](#url_domain) — the registrable domain (eTLD+1) of the URL's host, from a compiled-in Public Suffix List.
 
+Transform a URL:
+
+- [`url_normalize(url[, base])`](#url_normalize) — the canonical WHATWG form of a URL, or a reference resolved against a base URL.
+- [`url_origin(url)`](#url_origin) — the WHATWG origin of a URL, `scheme://host[:port]`.
+
 Extract query parameters:
 
 - [`query_params(url[, query_values])`](#query_params) — the decoded parameters of a URL as a `MAP`.
@@ -213,6 +218,41 @@ The answer is `NULL` where no registrable domain exists:
 The host is the parser's serialization. So an internationalized domain answers in punycode (`https://кто.рф/` → `xn--j1ail.xn--p1ai`).
 
 The suffixes come from a [Public Suffix List](https://publicsuffix.org/list/) snapshot that is compiled into the extension. The wildcard and exception rules are included, so `a.foo.ck` → `a.foo.ck` and `x.www.ck` → `www.ck`. The extension gets nothing at run time, and a given binary always gives the same answers. A snapshot refresh is a deliberate step (see [docs/UPDATING.md](docs/UPDATING.md)).
+
+### `url_normalize`
+
+`url_normalize` returns the WHATWG serialization of a URL: the scheme and the host in lowercase, the default port dropped, the dot segments resolved, the path percent-encoded.
+
+```sql
+SELECT url_normalize('HTTP://Ex.COM:80/a/../b?x#t');
+-- http://ex.com/b?x#t
+```
+
+With a base, it resolves the URL as a reference against the base, the way a browser resolves a link on a page. The base is a value of the row, so it can be a column.
+
+```sql
+SELECT url_normalize('../c', 'https://ex.com/a/b'), url_normalize('../c', base := 'https://ex.com/a/b');
+-- https://ex.com/c, https://ex.com/c
+
+SELECT url_normalize(href, page_url) FROM links;
+```
+
+- A `NULL` base is no base: `url_normalize(u, NULL)` is `url_normalize(u)`.
+- Without a base, a path with one leading `/` is normalized as a path (`/a/../b?x` → `/b?x`). Any other relative input (`../c`, `?x`, `//host/p`) has nothing to resolve against and gives `NULL`.
+- A base is an absolute URL. A relative base (`/a/b`) and a base that does not parse give `NULL`.
+- An empty query or fragment is dropped with its `?` or `#` (`https://x/p?#` → `https://x/p`), as everywhere in the extension an empty component is no component. This is the one place the result differs from the WHATWG `href`.
+- Input that does not parse gives `NULL`.
+
+### `url_origin`
+
+`url_origin` returns the WHATWG origin of a URL: `scheme://host[:port]`, with the default port dropped.
+
+```sql
+SELECT url_origin('https://Ex.com:8443/p?q'), url_origin('https://ex.com:443/p'), url_origin('blob:https://a.com/x');
+-- https://ex.com:8443, https://ex.com, https://a.com
+```
+
+The answer is `NULL` where WHATWG gives the URL an opaque origin — a non-special scheme (`myapp://open`, `mailto:a@b`), `file:`, `data:` — and for relative input and input that does not parse. A `blob:` URL over `http:` or `https:` has the origin of the URL inside it; any other `blob:` URL has none.
 
 ### `query_params`
 
@@ -340,7 +380,7 @@ uv run make plan_release       # bound-plan serialization round-trip
 
 Each target runs its harness against a build that already exists — a missing build stops make, naming the missing file; replace `release` with `debug` or `relassert` to test another build.
 
-The property harness fuzzes the totality contract ("junk gives `NULL` or an empty map, never an error"). The WPT corpus pins `url_components` to the browser-vendor conformance suite. The plan round trip protects the named-argument spelling and the axis through a re-bind of a serialized plan.
+The property harness fuzzes the totality contract ("junk gives `NULL` or an empty map, never an error"). The WPT corpus pins `url_components`, `url_normalize` and `url_origin` to the browser-vendor conformance suite. The plan round trip protects the named-argument spelling and the axis through a re-bind of a serialized plan.
 
 ### Benchmarks
 

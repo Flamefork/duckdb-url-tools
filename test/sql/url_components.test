@@ -76,6 +76,13 @@ SELECT url_components('//example.com/path');
 ----
 NULL
 
+# ada drops a tab or newline before it parses, so one between the two slashes still makes the input
+# protocol-relative; one after a single slash leaves it a path.
+query II
+SELECT url_components('/' || chr(9) || '/example.com/path'), url_components('/' || chr(10) || 'a/b').path;
+----
+NULL	/a/b
+
 # Empty string and NULL propagate to NULL.
 query II
 SELECT url_components(''), url_components(NULL);

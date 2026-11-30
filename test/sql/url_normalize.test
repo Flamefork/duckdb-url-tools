@@ -1,0 +1,129 @@
+# name: test/sql/url_normalize.test
+# description: url_normalize serializes a URL in its canonical WHATWG form, or resolves a reference against a base
+# group: [sql]
+
+require url_tools
+
+# Without a base: the WHATWG serialization — scheme and host lowercased, the default port dropped, dot
+# segments resolved.
+query I
+SELECT url_normalize('HTTP://Ex.COM:80/a/../b?x#t');
+----
+http://ex.com/b?x#t
+
+# With a base: the reference resolved against it, positionally or by name.
+query II
+SELECT url_normalize('../c', 'https://ex.com/a/b'), url_normalize('../c', base := 'https://ex.com/a/b');
+----
+https://ex.com/c	https://ex.com/c
+
+# An absolute input stays itself against a base — except the one WHATWG case: a special scheme equal to
+# the base's, without '//', is relative to the base.
+query II
+SELECT url_normalize('https://other.com/x', 'https://ex.com/a/b'), url_normalize('http:foo', 'http://ex.com/a/');
+----
+https://other.com/x	http://ex.com/a/foo
+
+# A single leading slash without a base is a path, normalized as one and handed back without a scheme.
+query II
+SELECT url_normalize('/a/../b?x'), url_normalize('/a/../b?x', NULL);
+----
+/b?x	/b?x
+
+# A NULL base is no base, also for an absolute input.
+query I
+SELECT url_normalize('HTTP://X/a/../b', NULL);
+----
+http://x/b
+
+# ada drops a tab or newline before it parses, so '/', a tab and '/' open a protocol-relative URL, not a path:
+# it has nothing to resolve against either.
+query II
+SELECT url_normalize('/' || chr(9) || '/EXAMPLE.com/a/../b'), url_normalize('/' || chr(10) || 'a/../b');
+----
+NULL	/b
+
+# Any other relative input without a base has nothing to resolve against.
+query IIIIII
+SELECT url_normalize('../c'), url_normalize('?x'), url_normalize('#x'), url_normalize('//h/p'), url_normalize('a/b'),
+       url_normalize('../c', NULL);
+----
+NULL	NULL	NULL	NULL	NULL	NULL
+
+# A base is an absolute URL: a relative or unparseable base answers NULL whatever the input.
+query IIII
+SELECT url_normalize('../c', '/a/b'), url_normalize('../c', '../a'), url_normalize('https://ex.com/', 'not a url'),
+       url_normalize('https://ex.com/', '');
+----
+NULL	NULL	NULL	NULL
+
+# An empty query or fragment is no query or fragment: '?' and '#' with nothing after them are dropped, a
+# non-empty one stays.
+query IIIII
+SELECT url_normalize('https://x/p?#'), url_normalize('https://x/p?#f'), url_normalize('https://x/p?q#'),
+       url_normalize('/p?'), url_normalize('?', 'https://ex.com/a/b?q');
+----
+https://x/p	https://x/p#f	https://x/p?q	/p	https://ex.com/a/b
+
+# Against a base with an opaque path WHATWG resolves only a fragment ('#…'); any other relative input fails.
+# The vendored ada v3.4.4 checks for a fragment anywhere in the input instead of a leading '#', so a path or a
+# query followed by a fragment resolves. A tripwire, not the contract: an ada bump that fixes it (v4.1.1 does)
+# fails this, and the expected answers become NULL (ticket ada-v4/01).
+query IIII
+SELECT url_normalize('#top', 'mailto:a@b'), url_normalize('inbox', 'mailto:a@b'),
+       url_normalize('inbox#top', 'mailto:a@b'), url_normalize('?s#t', 'mailto:a@b');
+----
+mailto:a@b#top	NULL	mailto:a@b/inbox#top	mailto:a@b?s#t
+
+# Totality: junk, empty and NULL input answer NULL, never an error and never an empty string.
+query IIIII
+SELECT url_normalize(''), url_normalize('http://exa mple.com'), url_normalize('http://[invalid'), url_normalize(NULL),
+       url_normalize(NULL, 'https://ex.com/');
+----
+NULL	NULL	NULL	NULL	NULL
+
+query I
+SELECT url_normalize('', 'https://ex.com/a/b');
+----
+https://ex.com/a/b
+
+# The base is a value of the row: one column mixes absolute, relative, unparseable and NULL bases.
+query II
+SELECT u, url_normalize(u, b) FROM (VALUES
+    ('../c', 'https://ex.com/a/b'),
+    ('../c', NULL),
+    ('/a/../b', NULL),
+    ('/a/../b', 'https://ex.com/x/y'),
+    ('../c', '/a/b'),
+    ('../c', 'not a url'),
+    ('HTTPS://EX.COM/', NULL),
+    (NULL, 'https://ex.com/')
+) t(u, b);
+----
+../c	https://ex.com/c
+../c	NULL
+/a/../b	/b
+/a/../b	https://ex.com/b
+../c	NULL
+../c	NULL
+HTTPS://EX.COM/	https://ex.com/
+NULL	NULL
+
+# Equal bases in a run of rows, then another base and back: each row is resolved against its own base,
+# an unparseable one included.
+query III
+SELECT i, u, url_normalize(u, b) FROM (VALUES
+    (1, 'c', 'https://ex.com/a/b'),
+    (2, 'd', 'https://ex.com/a/b'),
+    (3, 'c', 'not a url'),
+    (4, 'c', 'not a url'),
+    (5, 'c', 'https://other.com/x/'),
+    (6, 'c', 'https://ex.com/a/b')
+) t(i, u, b) ORDER BY i;
+----
+1	c	https://ex.com/a/c
+2	d	https://ex.com/a/d
+3	c	NULL
+4	c	NULL
+5	c	https://other.com/x/c
+6	c	https://ex.com/a/c

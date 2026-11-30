@@ -100,7 +100,9 @@ fresh upstream release and sync `docs/THIRD_PARTY_NOTICES.md`.
    `url/resources/urltestdata.json`, update the commit in
    `docs/THIRD_PARTY_NOTICES.md`). `verify` runs the WPT runner, and a new ada
    may legitimately turn allowlisted cases green: the runner fails until the
-   stale `KNOWN_ADA_DEVIATIONS` entries are deleted (see `test/README.md`).
+   stale `KNOWN_ADA_DEVIATIONS` entries are deleted (see `test/README.md`). A
+   refreshed corpus also changes how many cases each check compares: the runner
+   fails until the counts pinned in its `CHECKS` match the new corpus.
 5. Run `uv run make verify`, then the property harness at its default budget
    (see above). ada parses arbitrary untrusted input, so also confirm the
    Sanitizer CI run on the push is green — it exercises the parser under

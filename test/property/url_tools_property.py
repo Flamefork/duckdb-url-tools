@@ -480,6 +480,31 @@ def test_domain_is_a_suffix_of_the_host(url: str) -> None:
     assert "." in domain, f"url_domain {domain!r} carries no dot, so it is not a suffix plus a label"
 
 
+# Totality of the string-to-string functions: url_normalize never raises, whatever the input and the
+# base — a NULL one included — and neither does url_origin; junk answers NULL and nothing answers ''.
+@PROPERTY_SETTINGS
+@example(url="HTTP://Ex.COM:80/a/../b?#", base=None)
+@example(url="../c", base="https://example.com/a/b")
+@example(url="/a/../b?x", base=None)
+@example(url="?", base="https://example.com/a/b?q")
+@given(url=url_inputs, base=st.one_of(st.none(), url_inputs))
+def test_url_normalize_total(url: str, base: str | None) -> None:
+    normalized = SESSION.read(f"url_normalize({sql_literal(url)}, {sql_cell(base)})")
+    assert not isinstance(normalized, UrlToolsSession.Errored), f"url_normalize errored: {normalized.message}"
+    assert normalized != "", "url_normalize answered an empty string"
+
+
+@PROPERTY_SETTINGS
+@example(url="https://Ex.com:8443/p?q")
+@example(url="blob:https://a.com/x")
+@example(url="myapp://open")
+@given(url=url_inputs)
+def test_url_origin_total(url: str) -> None:
+    origin = SESSION.read(f"url_origin({sql_literal(url)})")
+    assert not isinstance(origin, UrlToolsSession.Errored), f"url_origin errored: {origin.message}"
+    assert origin != "", "url_origin answered an empty string"
+
+
 # The loose variant is total on anything at all — it is the one function whose input is not even
 # expected to be a URL — and it always yields a map, never NULL for a non-NULL input.
 @PROPERTY_SETTINGS
@@ -576,7 +601,9 @@ AXIS_FUNCTIONS = [
 
 def surface_calls(separator: str) -> list[str]:
     sep = sql_literal(separator)
-    calls = [f"{accessor}(u)" for accessor in URL_ACCESSORS] + ["url_domain(u)"]
+    calls = [f"{accessor}(u)" for accessor in URL_ACCESSORS] + ["url_domain(u)", "url_origin(u)"]
+    calls += ["url_normalize(u)", "url_normalize(u, u)", "url_normalize('../c', u)"]
+    calls += ["url_normalize(u, 'https://example.com/a/b')"]
     calls += [f"{accessor}(u, {VERBATIM_SCHEMES})" for accessor in TAIL_ACCESSORS]
     calls += [f"url_components(u, '{mode}', {VERBATIM_SCHEMES})" for mode in QUERY_VALUES_MODES]
     for function, args, modes in AXIS_FUNCTIONS:
@@ -649,6 +676,8 @@ PROPERTIES = [
     test_accessors_agree_with_components,
     test_verbatim_tail_is_a_suffix_of_the_input,
     test_domain_is_a_suffix_of_the_host,
+    test_url_normalize_total,
+    test_url_origin_total,
     test_query_params_loose_total,
     test_loose_is_conservative,
     test_query_params_from_string_total,

@@ -90,12 +90,12 @@ the plan with it.
 
 `test/wpt/urltestdata.json` is the WHATWG conformance corpus from
 [web-platform-tests](https://github.com/web-platform-tests/wpt), pinned at commit
-`181476aa16e8b28a07698bef3a0275fa53dd22e5`. It checks `url_components` against
-the same adversarial cases browser vendors hold their URL parsers to, so the glue
-between ada and the struct — scheme/fragment stripping, NULL semantics, field
-mapping — is pinned by the spec rather than by examples this repo thought of.
-Refreshing the corpus is a deliberate act, not an automatic one; see
-`docs/UPDATING.md`.
+`181476aa16e8b28a07698bef3a0275fa53dd22e5`. It checks `url_components`,
+`url_normalize` and `url_origin` against the same adversarial cases browser vendors
+hold their URL parsers to, so the glue between ada and the extension — scheme/fragment
+stripping, NULL semantics, field mapping — is pinned by the spec rather than by
+examples this repo thought of. Refreshing the corpus is a deliberate act, not an
+automatic one; see `docs/UPDATING.md`.
 
 ```bash
 uv run make wpt_release
@@ -103,20 +103,38 @@ uv run make wpt_release
 
 The runner also runs under sanitizers in CI.
 
-**Case selection** — a corpus entry is compared only if it is a case (not a
-section-comment string), has no `base` (`url_components` resolves no base URL),
-and has a non-empty `input` that does not start with `/` (this repo deliberately
-parses `/`-prefixed input as a relative path instead of failing). Failure cases
-must yield a NULL row; the rest are compared on every field of the default struct
-— `scheme`, `host`, `port`, `path`, `query` and `fragment` — so default-port
-normalization and the raw query are pinned by the spec too. Kept and skipped counts
-are printed per reason; nothing is dropped silently.
+**Case selection** — every check skips section-comment strings and prints its kept
+and skipped counts per reason; nothing is dropped silently. A corpus entry that is
+neither a case nor a comment stops the run, and so does a case outside the corpus
+format the runner knows (`GETTERS` and its neighbours in the runner): an unknown
+field, a field of another type (`failure` a boolean, `base` a string, null or
+absent, every other field a string), a case that parses without one of the
+getters every such case records, or a failure case with a getter. A case without
+`failure` is not a failure case. How many cases each check compares is pinned in `CHECKS`, so a selection that keeps more or fewer cases than the pinned
+corpus gives fails the run. Failure cases must yield NULL from every function.
+
+- `url_components` compares a case only if it has no `base` (`url_components`
+  resolves no base URL) and a non-empty `input` without a single leading `/` (this
+  repo deliberately parses such input as a relative path instead of failing; a
+  tab or newline between two slashes does not count, as WHATWG drops it). The rest are compared on every field of the default struct — `scheme`,
+  `host`, `port`, `path`, `query` and `fragment` — so default-port normalization and
+  the raw query are pinned by the spec too.
+- `url_normalize(input, base)` compares every case, with or without a `base`, against
+  `href` — except an input with a single leading `/` (not `//`) without a base, by
+  the same deviation. The
+  expected `href` drops an empty query's `?` and an empty fragment's `#`
+  (`normalized_href` in the runner), as `url_normalize` does.
+- `url_origin(input)` compares every case without a `base` that is a failure case
+  or that the corpus gives an `origin`: it reads its input as WHATWG does, so the
+  `/`-prefix deviation does not apply. The corpus's `"null"` origin is expected as
+  NULL.
 
 **Coverage gap, recorded honestly**: the `/`-prefix skip rule never actually
 fires — every relative input in the corpus carries a `base`, so the base-less
-filter already excludes it. The corpus therefore pins absolute-URL parsing and
-failure semantics only, and does not exercise the `relative:` placeholder-scheme
-path in `UrlToolsParseInput` at all. That path stays covered by SQLLogic cases.
+filter already excludes it. The corpus therefore pins resolution against a base,
+absolute-URL parsing and failure semantics, and does not exercise the `relative:`
+placeholder-scheme path in `UrlToolsParseInput` at all. That path stays covered by
+SQLLogic cases.
 
 **Known ada deviations** — `KNOWN_ADA_DEVIATIONS` in the runner allowlists 8
 cases, counted and printed in the summary (never silently suppressed). WPT commit
@@ -124,8 +142,8 @@ cases, counted and printed in the summary (never silently suppressed). WPT commi
 domains, even ones starting with `xn--` — so an ASCII host carrying an invalid
 punycode label (`http://a.b.c.xn--pokxncvks`, `https://xn--/`, …) must now parse.
 The vendored ada v3.4.4 predates the change, still rejects such a host, and
-`url_components` returns NULL. The allowlist is keyed on the exact inputs and on
-the exact deviation, so a new mismatch — or one of these inputs deviating
+every function returns NULL for it. The allowlist is keyed on the exact inputs and on
+the exact deviation — a NULL answer where WPT expects one — so a new mismatch — or one of these inputs deviating
 *differently* — still fails the run. It is a tripwire, not an exemption: if an
 allowlisted case starts matching WPT (an ada bump caught up) the runner fails and
 tells you to delete the entry.
