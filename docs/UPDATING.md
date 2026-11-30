@@ -75,7 +75,14 @@ When a new DuckDB stable release comes out:
    holds.
 10. Commit the submodule bumps, the workflow edits, the `pyproject.toml` /
     `uv.lock` pin and the `test/wasm` pin and lockfile together, then push and
-    confirm the distribution pipeline is green.
+    confirm the distribution pipeline is green. Check also that its test step
+    still runs `make test_release`: the log shows the runner called with
+    `--test-flags` carrying `REQUIRE_UNITTEST_FLAGS` from the `Makefile`. Once the DuckDB tree
+    has `scripts/ci/run_extension_autoload_tests.py`, extension-ci-tools may
+    test through its test bundle instead (`supports_test_bundle` in
+    `scripts/ci_phase.py`), which never calls `make test_release`, so the
+    `Makefile` guard that fails a test whose extension did not load stops
+    applying in CI.
 
 ## Vendored dependencies (third_party/)
 

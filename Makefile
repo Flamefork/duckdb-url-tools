@@ -65,10 +65,27 @@ tidy-check:
 # Vector and chunk verification (sizes, validity, vector types) is a runtime setting since DuckDB 2.0,
 # not a property of the build; the assert and debug builds switch it on with DuckDB's config. The runner
 # works from the duckdb/ directory, so the config path is relative to it.
+# Every target also passes unittest --require for each extension the tests `require`. Without it the
+# runner reports a test whose extension did not load as skipped, not failed: it swallows the exception
+# of a failed load as well, so a build that lost url_tools ran nothing and still passed, in CI too,
+# which calls test_release. With --require that test fails with `require url_tools: FAILED`.
+# T is assembled once for every RUN_TEST target: the guard, the target's own arguments, then the test
+# selection — the caller's T, which test_relassert and test_vector_size_2 ignore. The runner keeps only
+# the last --test-flags it is given, and argparse takes any prefix down to --test-f for it, so a word of
+# the caller's T that starts so would drop the guard: make stops instead. The assembled T is set on the
+# test targets only: a T from the environment is exported, and set globally it would reach the sub-make
+# verify runs already guarded. The guard is an override, so a make command line cannot empty it.
+override REQUIRE_UNITTEST_FLAGS = --require url_tools --require json
 CHECKED_RUNNER_ARGS = --max-retries 0 --test-config test/configs/internal_vector_verification.json
+TEST_SELECTION := $(T)
 .PHONY: test_relassert test_vector_size_2
-test_relassert test_vector_size_2: override T = $(CHECKED_RUNNER_ARGS) "$(TESTS_BASE_DIRECTORY)*"
-test_debug: override T := $(CHECKED_RUNNER_ARGS) $(T)
+test_release test_reldebug test_debug test_relassert test_vector_size_2: override T = \
+	--test-flags "$(REQUIRE_UNITTEST_FLAGS)" $(TARGET_RUNNER_ARGS) \
+	$(if $(filter --test-f% "--test-f% '--test-f%,$(TEST_SELECTION)),$(error T carries its own --test-flags, which \
+	would replace the unittest flags $(REQUIRE_UNITTEST_FLAGS): add the flag to REQUIRE_UNITTEST_FLAGS in the Makefile \
+	instead),$(TEST_SELECTION))
+test_debug test_relassert test_vector_size_2: TARGET_RUNNER_ARGS = $(CHECKED_RUNNER_ARGS)
+test_relassert test_vector_size_2: TEST_SELECTION = "$(TESTS_BASE_DIRECTORY)*"
 test_relassert test_vector_size_2: test_%:
 	$(call RUN_TEST,$*)
 
@@ -152,12 +169,13 @@ verify:
 # tracks definedness only through the malloc it replaces, so an uninitialized read from a reused
 # result buffer would pass unseen. A target-specific append, not a recursive make: it reaches the
 # reldebug prerequisite without re-quoting the caller's flags, and EXT_RELEASE_FLAGS comes last on the
-# CMake line, so the OFF wins.
+# CMake line, so the OFF wins. It runs unittest without the runner, so it passes the --require guard of
+# the test targets above itself.
 .PHONY: memcheck
 memcheck: EXT_RELEASE_FLAGS += -DENABLE_JEMALLOC=OFF
 memcheck: reldebug
 	valgrind --tool=memcheck --track-origins=yes --leak-check=no --error-exitcode=99 \
-		./build/reldebug/$(TEST_PATH) "$(TESTS_BASE_DIRECTORY)*"
+		./build/reldebug/$(TEST_PATH) $(REQUIRE_UNITTEST_FLAGS) "$(TESTS_BASE_DIRECTORY)*"
 
 # DuckDB's format-check only walks src/ and test/, so the Python under bench/ and scripts/ has no
 # formatter behind it. Same black settings as duckdb/scripts/format.py (declared in pyproject.toml),
