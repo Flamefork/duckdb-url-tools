@@ -11,6 +11,14 @@ SELECT url_normalize('HTTP://Ex.COM:80/a/../b?x#t');
 ----
 http://ex.com/b?x#t
 
+# In a file URL '..' keeps a first segment that is a drive letter ('C:') and drops one that only starts
+# with it ('C:Windows'); url_path sees the same resolved path.
+query III
+SELECT url_normalize('file:///C:/../Downloads'), url_normalize('file:///C:Windows/../Downloads'),
+       url_path('file:///C:Windows/../Downloads');
+----
+file:///C:/Downloads	file:///Downloads	/Downloads
+
 # With a base: the reference resolved against it, positionally or by name.
 query II
 SELECT url_normalize('../c', 'https://ex.com/a/b'), url_normalize('../c', base := 'https://ex.com/a/b');
@@ -65,15 +73,13 @@ SELECT url_normalize('https://x/p?#'), url_normalize('https://x/p?#f'), url_norm
 ----
 https://x/p	https://x/p#f	https://x/p?q	/p	https://ex.com/a/b
 
-# Against a base with an opaque path WHATWG resolves only a fragment ('#…'); any other relative input fails.
-# The vendored ada v3.4.4 checks for a fragment anywhere in the input instead of a leading '#', so a path or a
-# query followed by a fragment resolves. A tripwire, not the contract: an ada bump that fixes it (v4.1.1 does)
-# fails this, and the expected answers become NULL (ticket ada-v4/01).
+# Against a base with an opaque path WHATWG resolves only a fragment ('#…'); any other relative input fails, even
+# one that carries a fragment after a path or a query.
 query IIII
 SELECT url_normalize('#top', 'mailto:a@b'), url_normalize('inbox', 'mailto:a@b'),
        url_normalize('inbox#top', 'mailto:a@b'), url_normalize('?s#t', 'mailto:a@b');
 ----
-mailto:a@b#top	NULL	mailto:a@b/inbox#top	mailto:a@b?s#t
+mailto:a@b#top	NULL	NULL	NULL
 
 # Totality: junk, empty and NULL input answer NULL, never an error and never an empty string.
 query IIIII

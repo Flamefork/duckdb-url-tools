@@ -271,8 +271,8 @@ void UrlToolsClearQueryParams(UrlToolsLocalState &local_state) {
 
 // Splits a query string on a custom pair separator, mirroring the WHATWG form
 // parsing that ada::url_search_params hardcodes for '&': empty segments are
-// skipped, the key ends at the first '=', '+' decodes to space, then
-// percent-escapes decode. Decoded pairs are collected fully before taking views,
+// skipped, the key ends at the first '=', and each side decodes with the
+// decoder ada uses for '&'. Decoded pairs are collected fully before taking views,
 // so vector growth cannot invalidate them.
 void UrlToolsCollectCustomSeparated(std::string_view query, std::string_view separator,
                                     UrlToolsLocalState &local_state) {
@@ -283,12 +283,9 @@ void UrlToolsCollectCustomSeparated(std::string_view query, std::string_view sep
 		auto current = separator_index == std::string_view::npos ? input : input.substr(0, separator_index);
 		if (!current.empty()) {
 			auto equal = current.find('=');
-			std::string name(current.substr(0, equal == std::string_view::npos ? current.size() : equal));
-			std::string value(equal == std::string_view::npos ? std::string_view() : current.substr(equal + 1));
-			std::replace(name.begin(), name.end(), '+', ' ');
-			std::replace(value.begin(), value.end(), '+', ' ');
-			pairs.emplace_back(ada::unicode::percent_decode(name, name.find('%')),
-			                   ada::unicode::percent_decode(value, value.find('%')));
+			auto name = equal == std::string_view::npos ? current : current.substr(0, equal);
+			auto value = equal == std::string_view::npos ? std::string_view() : current.substr(equal + 1);
+			pairs.emplace_back(ada::unicode::form_urlencoded_decode(name), ada::unicode::form_urlencoded_decode(value));
 		}
 		if (separator_index == std::string_view::npos) {
 			break;
@@ -309,7 +306,8 @@ void UrlToolsCollectQueryParams(std::string_view query, std::string_view separat
 		return;
 	}
 	if (separator == "&") {
-		params.reset(query);
+		// Construct rather than reset: reset copies its input first, in case it points into the object itself.
+		params = ada::url_search_params(query);
 		local_state.query_params.reserve(params.size());
 		for (const auto &entry : params) {
 			UrlToolsPutQueryParam(local_state, entry.first, entry.second, 0);
@@ -555,20 +553,20 @@ void UrlToolsCollectLooseParams(std::string_view raw, ada::url_search_params &fr
                                 ada::url_search_params &query_params, UrlToolsLocalState &local_state) {
 	auto parsed = UrlToolsParseInput(raw, local_state);
 	if (!parsed.url) {
-		query_params.reset(UrlToolsLooseQuery(raw));
+		query_params = ada::url_search_params(UrlToolsLooseQuery(raw));
 		for (const auto &entry : query_params) {
 			UrlToolsPutQueryParam(local_state, entry.first, entry.second, 0);
 		}
 		return;
 	}
-	fragment_params.reset(UrlToolsFragmentQuery(StripLeadingChar(parsed.url->get_hash(), '#')));
+	fragment_params = ada::url_search_params(UrlToolsFragmentQuery(StripLeadingChar(parsed.url->get_hash(), '#')));
 	for (const auto &entry : fragment_params) {
 		UrlToolsPutQueryParam(local_state, entry.first, entry.second, 0);
 	}
 	// Everything collected so far is fragment-side, so the current value count is the boundary the
 	// overriding pass measures a key's chain against.
 	auto override_from = local_state.query_values.size();
-	query_params.reset(StripLeadingChar(parsed.url->get_search(), '?'));
+	query_params = ada::url_search_params(StripLeadingChar(parsed.url->get_search(), '?'));
 	for (const auto &entry : query_params) {
 		UrlToolsPutQueryParam(local_state, entry.first, entry.second, override_from);
 	}
@@ -1054,8 +1052,7 @@ void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
 		    if (!parsed.url) {
 			    return std::nullopt;
 		    }
-		    ada::url_search_params params;
-		    params.reset(StripLeadingChar(parsed.url->get_search(), '?'));
+		    ada::url_search_params params(StripLeadingChar(parsed.url->get_search(), '?'));
 
 		    // The map's keys are the sanitized ones, so the comparison has to run against those too —
 		    // otherwise a key with ill-formed bytes would be unreachable through this function.

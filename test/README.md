@@ -89,8 +89,8 @@ the plan with it.
 ## WPT URL corpus (non-SQLLogic)
 
 `test/wpt/urltestdata.json` is the WHATWG conformance corpus from
-[web-platform-tests](https://github.com/web-platform-tests/wpt), pinned at commit
-`181476aa16e8b28a07698bef3a0275fa53dd22e5`. It checks `url_components`,
+[web-platform-tests](https://github.com/web-platform-tests/wpt), pinned at the commit
+`docs/THIRD_PARTY_NOTICES.md` records. It checks `url_components`,
 `url_normalize` and `url_origin` against the same adversarial cases browser vendors
 hold their URL parsers to, so the glue between ada and the extension — scheme/fragment
 stripping, NULL semantics, field mapping — is pinned by the spec rather than by
@@ -136,17 +136,16 @@ absolute-URL parsing and failure semantics, and does not exercise the `relative:
 placeholder-scheme path in `UrlToolsParseInput` at all. That path stays covered by
 SQLLogic cases.
 
-**Known ada deviations** — `KNOWN_ADA_DEVIATIONS` in the runner allowlists 8
-cases, counted and printed in the summary (never silently suppressed). WPT commit
-`b63305b743` (2026-06-25) applied a WHATWG change — IDNA cannot fail ASCII
-domains, even ones starting with `xn--` — so an ASCII host carrying an invalid
-punycode label (`http://a.b.c.xn--pokxncvks`, `https://xn--/`, …) must now parse.
-The vendored ada v3.4.4 predates the change, still rejects such a host, and
-every function returns NULL for it. The allowlist is keyed on the exact inputs and on
-the exact deviation — a NULL answer where WPT expects one — so a new mismatch — or one of these inputs deviating
-*differently* — still fails the run. It is a tripwire, not an exemption: if an
-allowlisted case starts matching WPT (an ada bump caught up) the runner fails and
-tells you to delete the entry.
+**Known ada deviations** — `KNOWN_ADA_DEVIATIONS` in the runner allowlists cases
+where the vendored ada disagrees with the pinned corpus, counted and printed in the
+summary (never silently suppressed). A corpus refresh can outrun ada — WHATWG changes
+land in WPT before ada catches up — and the cases it breaks go there. The allowlist is
+keyed on the exact inputs and on the exact deviation — a NULL answer where WPT
+expects one — so a new mismatch — or one of these inputs deviating *differently* —
+still fails the run. It is a tripwire, not an exemption: if an allowlisted case
+starts matching WPT (an ada bump caught up), or drops out of the checked corpus
+cases (a corpus refresh removed it), the runner fails and tells you to delete the
+entry.
 
 ## Wasm load test (non-SQLLogic)
 

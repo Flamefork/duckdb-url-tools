@@ -33,27 +33,13 @@ FIELD_MAPPING = (
 )
 
 # Known deviations of the vendored ada from the pinned corpus — counted and printed, never
-# silently suppressed. WPT commit b63305b743 (2026-06-25) applied a WHATWG change ("IDNA
-# cannot fail ASCII domains, even if they start with xn--"), so an ASCII host carrying an
-# invalid punycode label must now parse. Vendored ada v3.4.4 (released 2026-03) predates the
-# change and still rejects such a host, so every function answers NULL for it.
+# silently suppressed; when they arise, see "Known ada deviations" in test/README.md.
 #
 # Keyed on exact inputs and on the exact deviation — a NULL answer where WPT expects one: a new
 # mismatch, or a different deviation on these inputs (e.g. the host parses but a field is wrong),
 # still fails the runner. When an ada bump makes one of these parse, the runner fails and says to
 # delete the entry — an allowlist entry that stopped being needed is signal, not noise.
-KNOWN_ADA_DEVIATIONS = frozenset(
-    {
-        "http://a.b.c.xn--pokxncvks",
-        "http://a.b.c.XN--pokxncvks",
-        "http://a.b.c.Xn--pokxncvks",
-        "http://10.0.0.xn--pokxncvks",
-        "http://10.0.0.XN--pokxncvks",
-        "http://10.0.0.xN--pokxncvks",
-        "https://xn--/",
-        "file://xn--/p",
-    }
-)
+KNOWN_ADA_DEVIATIONS: frozenset[str] = frozenset()
 
 
 # The getters the corpus records for every case that parses, the ones it records for some, and the fields
@@ -247,9 +233,9 @@ def scalar_deviations(expected_of: Callable[[WptCase], str | None]) -> Callable[
 # count: a selection that keeps more or fewer cases fails the run instead of passing on what is left, and a
 # corpus refresh updates the counts (docs/UPDATING.md).
 CHECKS = (
-    ("url_components", components_skip, "url_components(u)", components_deviations, 554),
-    ("url_normalize", normalize_skip, "url_normalize(u, b)", scalar_deviations(normalized_href), 891),
-    ("url_origin", origin_skip, "url_origin(u)", scalar_deviations(normalized_origin), 455),
+    ("url_components", components_skip, "url_components(u)", components_deviations, 572),
+    ("url_normalize", normalize_skip, "url_normalize(u, b)", scalar_deviations(normalized_href), 915),
+    ("url_origin", origin_skip, "url_origin(u)", scalar_deviations(normalized_origin), 473),
 )
 
 

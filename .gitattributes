@@ -1,0 +1,5 @@
+# Produced by a tool, not written here: the ada amalgamation (upstream's amalgamate script) and the
+# compiled Public Suffix List table (scripts/generate_psl.py). Diff views and review tooling skip them.
+third_party/ada/ada.h linguist-generated
+third_party/ada/ada.cpp linguist-generated
+third_party/psl/psl_rules.cpp linguist-generated

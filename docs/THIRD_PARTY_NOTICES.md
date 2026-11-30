@@ -20,7 +20,7 @@ Copyright 2018-2025 Stichting DuckDB Foundation.
 ### Ada URL Parser
 
 - Upstream: https://github.com/ada-url/ada
-- Version: v3.4.4 (vendored amalgamated build)
+- Version: v4.1.1 (vendored amalgamated build)
 - Files: `third_party/ada/ada.h`, `third_party/ada/ada.cpp`
 - License: dual Apache-2.0 / MIT
 - License texts: `LICENSE-APACHE` and `LICENSE-MIT` in the upstream repository
@@ -54,7 +54,7 @@ emitted as a C string — so it is covered by the same license as the list itsel
 ### web-platform-tests URL corpus
 
 - Upstream: https://github.com/web-platform-tests/wpt
-- Version: commit `181476aa16e8b28a07698bef3a0275fa53dd22e5` (file `url/resources/urltestdata.json`)
+- Version: commit `db1f949d93f29c04ae8e7f2c89722c748943cf85` (file `url/resources/urltestdata.json`)
 - Files: `test/wpt/urltestdata.json` (test data only; not compiled into any binary)
 - License: The 3-Clause BSD License
 - License text: `LICENSE.md` in the upstream repository
