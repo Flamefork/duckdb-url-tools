@@ -2,17 +2,26 @@
 
 This directory serves two purposes:
 
-- catch performance regressions in `url_tools` against a stored baseline;
+- catch performance regressions in `url_tools`: the tree's build against the build of a commit,
+  timed in one run;
 - compare `url_tools` operations against [netquack](https://github.com/hatamiarash7/duckdb-netquack)
   (the community URL extension) and stock DuckDB SQL on comparable tasks.
 
 ## Quick start
 
 ```bash
-uv run make release                                  # the bench loads this build
-uv run --frozen python bench/run_benchmarks.py       # full run -> bench/results/latest.json
-uv run --frozen python bench/compare_results.py      # latest vs bench/results/baseline.json
+uv run make release                                  # the bench loads this build as target url_tools
+uv run --frozen python bench/run_benchmarks.py --target main=path/to/main/url_tools.duckdb_extension
+uv run --frozen python bench/compare_results.py      # url_tools vs url_tools@main in latest.json
 ```
+
+These commands run anywhere; timings worth comparing come from the stand (see
+[Regression workflow](#regression-workflow)), not from a busy workstation.
+
+`--target LABEL=PATH` (repeatable) times one more build of the extension as target
+`url_tools@LABEL`: it runs every url_tools operation in its own connection and passes
+the correctness gate like any other target. Without `--target` the harness times only
+the tree's build.
 
 `run_benchmarks.py` generates any missing parquet files in `bench/data/`, runs a
 correctness gate, and times every case. The first run needs network access to
@@ -30,31 +39,45 @@ single-thread cost and parallel scaling are visible side by side.
 
 ## Regression workflow
 
-`bench/results/baseline.json` is committed on purpose; `latest.json` and
-`bench/data/` are generated and git-ignored. After a performance-relevant change:
+Time on the shared Data Staging stand, not on a workstation: the maintainers'
+skill `stand-bench` (`.claude/skills/stand-bench/`, kept outside the repository
+with the project's other agent skills) builds the tree and a commit there
+and runs this harness with targets `url_tools` (the tree), `url_tools@self` (a
+second copy of it) and `url_tools@<commit>`. After a performance-relevant change:
 
 ```bash
-uv run --frozen python bench/run_benchmarks.py
-uv run --frozen python bench/compare_results.py
+.claude/skills/stand-bench/stand-bench measure --commit main --threads 1 && uv run --frozen python bench/compare_results.py
 ```
 
-`compare_results.py` exits non-zero when a **single-threaded** `url_tools` case
-is slower than the baseline beyond `--tolerance-pct` (default 10%) and
-`--min-effect-ms` (default 1 ms). It also exits non-zero when baseline and latest
-share no single-threaded `url_tools` case — a run with nothing to gate is not a pass.
+`compare_results.py` is the gate. It exits non-zero when a **single-threaded**
+`url_tools` case is slower than the same case of the one commit build in the run
+beyond `--tolerance-pct` (default 10%) and `--min-effect-ms` (default 1 ms). It
+also exits non-zero when the run carries no commit build, or more than one, or no
+single-threaded case both builds share — a run with nothing to gate is not a pass.
+Next to each delta it prints `url_tools@self` against `url_tools` (`-` when the
+run has no `self` target): a delta no larger than that in magnitude is the run's
+noise. `self` never affects the exit code.
 
-Multi-threaded rows are shown but never gate: on a machine that is not idle they
+Multi-threaded rows appear in the harness summary but never gate, and the gate
+does not print them: on a machine that is not idle they
 swing 18–36% run to run for the same binary (measured over five back-to-back
 runs), and the stock-SQL rows drift with them — that is CPU contention, not this
 extension's code. A gate that can be tripped by a background VM is a coin flip,
 so parallel scaling stays informational. netquack/native rows never gate either.
 
-Stored baselines drift with machine state — treat a flagged regression as a hint
-and confirm by re-running both builds in one session. To refresh the baseline
-after an intentional change, run the benchmarks **on an idle machine** (check
-`uptime` first: a load average anywhere near the core count invalidates the run),
-copy `latest.json` over `baseline.json`, and commit it saying why it was
-refreshed.
+`bench/results/baseline.json` is committed on purpose; `latest.json` and
+`bench/data/` are generated and git-ignored. The baseline is a point in history
+and the reference for the ratios to stock SQL, taken on the stand by a full
+`measure --threads 1` of the code it is committed with: code changed after it was
+taken means taking it again. It never gates, because it was timed under other
+load:
+
+```bash
+uv run --frozen python bench/compare_results.py --baseline bench/results/baseline.json
+```
+
+prints the deltas of `latest.json` against it and exits zero whatever they are;
+with no case shared by both files it exits non-zero.
 
 ## Operation set
 

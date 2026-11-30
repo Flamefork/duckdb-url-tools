@@ -42,16 +42,44 @@ def bootstrap_extensions(target_labels: set[str]) -> None:
         con.close()
 
 
-def connect(target_label: str) -> duckdb.DuckDBPyConnection:
-    target = TARGETS[target_label]
+# The tree's own build keeps the label `url_tools`, so its rows stay comparable with every stored
+# result; each extra build of the extension is one more url_tools target, `url_tools@<label>`.
+def url_tools_builds(extra_targets: list[str]) -> dict[str, Path]:
+    builds = {"url_tools": URL_TOOLS_EXTENSION_PATH}
+    for argument in extra_targets:
+        label, separator, path = argument.partition("=")
+        if not separator or not label or not path:
+            raise SystemExit(f"--target takes LABEL=PATH, got {argument!r}")
+        target_label = f"url_tools@{label}"
+        if target_label in builds:
+            raise SystemExit(f"--target label {label!r} is given twice")
+        builds[target_label] = Path(path)
+    for target_label, path in builds.items():
+        if not path.exists():
+            hint = "run `uv run make release` first" if target_label == "url_tools" else "check --target"
+            raise SystemExit(f"{path} not found for target {target_label!r}; {hint}")
+    return builds
+
+
+def stack_of(target_label: str) -> str:
+    return target_label.partition("@")[0]
+
+
+def connect(target_label: str, builds: dict[str, Path]) -> duckdb.DuckDBPyConnection:
+    target = TARGETS[stack_of(target_label)]
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
     for extension in target["extensions"]:
         con.execute(f"LOAD {extension}")
     if target["load_url_tools"]:
-        if not URL_TOOLS_EXTENSION_PATH.exists():
-            raise RuntimeError(f"{URL_TOOLS_EXTENSION_PATH} not found; run `uv run make release` first")
-        con.execute(f"LOAD '{URL_TOOLS_EXTENSION_PATH}'")
+        con.load_extension(str(builds[target_label]))
     return con
+
+
+def operation_targets(spec: dict, builds: dict[str, Path]) -> dict[str, str]:
+    targets = dict(spec["targets"])
+    if "url_tools" in targets:
+        targets |= {label: targets["url_tools"] for label in builds if label != "url_tools"}
+    return targets
 
 
 def normalize_gate_value(value: object) -> object:
@@ -73,15 +101,17 @@ def gate_rows_sql(column: str, values: list[str]) -> str:
 # about to be timed must agree on the curated rows where the contracts overlap
 # exactly. A silent semantic divergence would otherwise turn the throughput
 # comparison into a comparison of different work.
-def run_gate(operations: dict[str, dict], target_labels: set[str]) -> None:
+def run_gate(
+    operations: dict[str, dict], plan: dict[str, dict[str, str]], target_labels: set[str], builds: dict[str, Path]
+) -> None:
     for operation, spec in operations.items():
-        targets = {label: expr for label, expr in spec["targets"].items() if label in target_labels}
+        targets = plan[operation]
         if len(targets) < 2:
             continue
         gate_values = GATE_URLS if spec["input"] == "urls" else GATE_QUERY_STRINGS
         outputs = {}
         for label, expr in targets.items():
-            con = connect(label)
+            con = connect(label, builds)
             con.execute(gate_rows_sql(spec["column"], gate_values))
             rows = con.execute(f"SELECT {expr} FROM _bench_in").fetchall()
             outputs[label] = [normalize_gate_value(value) for (value,) in rows]
@@ -96,8 +126,10 @@ def run_gate(operations: dict[str, dict], target_labels: set[str]) -> None:
     print(f"correctness gate passed ({', '.join(sorted(target_labels))})")
 
 
-def run_case(target_label: str, expr: str, spec: dict, size: str, threads: int, runs: int) -> dict:
-    con = connect(target_label)
+def run_case(
+    target_label: str, builds: dict[str, Path], expr: str, spec: dict, size: str, threads: int, runs: int
+) -> dict:
+    con = connect(target_label, builds)
     con.execute(f"SET threads = {threads}")
     con.execute(
         f"CREATE OR REPLACE TEMP TABLE _bench_in AS "
@@ -119,6 +151,13 @@ def run_case(target_label: str, expr: str, spec: dict, size: str, threads: int, 
     }
 
 
+# A target's timing and its ratio to the tree's build; '-' where either timing is missing.
+def ms_and_ratio(ms: float | None, url_tools_ms: float | None) -> tuple[str, str]:
+    if ms is None:
+        return "-", "-"
+    return f"{ms:.1f}", f"{ms / url_tools_ms:.2f}" if url_tools_ms is not None else "-"
+
+
 def print_summary(results: list[dict]) -> None:
     by_case: dict[tuple, dict[str, float]] = {}
     for row in results:
@@ -129,22 +168,34 @@ def print_summary(results: list[dict]) -> None:
     print("-" * len(header))
     for (operation, size, threads), timings in by_case.items():
         url_tools_ms = timings.get("url_tools")
-
-        def cell(label: str) -> tuple[str, str]:
-            ms = timings.get(label)
-            if ms is None:
-                return "-", "-"
-            ratio = f"{ms / url_tools_ms:.2f}" if url_tools_ms else "-"
-            return f"{ms:.1f}", ratio
-
-        netquack_ms, netquack_ratio = cell("netquack")
-        native_ms, native_ratio = cell("native")
         url_tools_cell = f"{url_tools_ms:.1f}" if url_tools_ms is not None else "-"
+        netquack_ms, netquack_ratio = ms_and_ratio(timings.get("netquack"), url_tools_ms)
+        native_ms, native_ratio = ms_and_ratio(timings.get("native"), url_tools_ms)
         print(
             f"{operation:<20} {size:>5} {threads:>3} {url_tools_cell:>10} "
             f"{netquack_ms:>10} {netquack_ratio:>6} {native_ms:>10} {native_ratio:>7}"
         )
     print("\nratios are target_ms / url_tools_ms: above 1.00 means url_tools is faster")
+
+    builds = sorted({label for timings in by_case.values() for label in timings if "@" in label})
+    if not builds:
+        return
+    header = f"{'operation':<20} {'size':>5} {'thr':>3} {'url_tools':>10}" + "".join(
+        f" {label.partition('@')[2][:12]:>12} {'/ut':>6}" for label in builds
+    )
+    print()
+    print(header)
+    print("-" * len(header))
+    for (operation, size, threads), timings in by_case.items():
+        url_tools_ms = timings.get("url_tools")
+        if url_tools_ms is None:
+            continue
+        cells = "".join(
+            f" {ms:>12} {ratio:>6}"
+            for ms, ratio in (ms_and_ratio(timings.get(label), url_tools_ms) for label in builds)
+        )
+        print(f"{operation:<20} {size:>5} {threads:>3} {url_tools_ms:>10.1f}{cells}")
+    print("\nbuild ratios are build_ms / url_tools_ms of the tree's build: above 1.00 means the tree's build is faster")
 
 
 def main() -> None:
@@ -159,6 +210,13 @@ def main() -> None:
     parser.add_argument("--threads", default=",".join(str(t) for t in DEFAULT_THREADS))
     parser.add_argument("--skip-netquack", action="store_true")
     parser.add_argument("--output", type=Path, default=RESULTS_DIR / "latest.json")
+    parser.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        metavar="LABEL=PATH",
+        help="also time the url_tools build at PATH as target url_tools@LABEL; repeatable",
+    )
     args = parser.parse_args()
 
     sizes = args.sizes.split(",")
@@ -170,22 +228,24 @@ def main() -> None:
     if not operations:
         raise SystemExit(f"no operations match filter {args.filter!r}")
 
-    target_labels = {label for spec in operations.values() for label in spec["targets"]}
-    if args.skip_netquack:
-        target_labels.discard("netquack")
+    builds = url_tools_builds(args.target)
+    skipped = {"netquack"} if args.skip_netquack else set()
+    plan = {
+        operation: {label: expr for label, expr in operation_targets(spec, builds).items() if label not in skipped}
+        for operation, spec in operations.items()
+    }
+    target_labels = {label for targets in plan.values() for label in targets}
 
     ensure_data({spec["input"] for spec in operations.values()}, sizes)
-    bootstrap_extensions(target_labels)
-    run_gate(operations, target_labels)
+    bootstrap_extensions({stack_of(label) for label in target_labels})
+    run_gate(operations, plan, target_labels, builds)
 
     results = []
     for operation, spec in operations.items():
-        for target_label, expr in spec["targets"].items():
-            if target_label not in target_labels:
-                continue
+        for target_label, expr in plan[operation].items():
             for size in sizes:
                 for threads in thread_modes:
-                    case = run_case(target_label, expr, spec, size, threads, args.runs)
+                    case = run_case(target_label, builds, expr, spec, size, threads, args.runs)
                     case.update(
                         {
                             "operation": operation,

@@ -323,12 +323,14 @@ The property harness fuzzes the totality contract ("junk gives `NULL` or an empt
 
 ### Benchmarks
 
-Performance is important for this extension. The harness gates `url_tools` against a stored baseline, and compares it with [netquack](https://github.com/hatamiarash7/duckdb-netquack) and stock DuckDB SQL.
+Performance is important for this extension. The harness times `url_tools` against [netquack](https://github.com/hatamiarash7/duckdb-netquack) and stock DuckDB SQL, and gates the tree's build against the build of a commit timed in the same run. A stored baseline (`bench/results/baseline.json`) is a point in history, not a gate.
 
 ```bash
-uv run --frozen python bench/run_benchmarks.py       # full run -> bench/results/latest.json
-uv run --frozen python bench/compare_results.py      # latest vs bench/results/baseline.json
+uv run --frozen python bench/run_benchmarks.py --target main=path/to/main/url_tools.duckdb_extension
+uv run --frozen python bench/compare_results.py      # tree's build vs the commit build in bench/results/latest.json
 ```
+
+The maintainers time on a shared Linux stand rather than on a workstation, with their `stand-bench` agent skill, which lives outside the repository; the harness itself runs anywhere.
 
 [bench/README.md](bench/README.md) documents the operation set, the comparison contracts, and the result-reading rules.
 
