@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from json import loads as json_loads
 from os import environ
 from pathlib import Path
@@ -191,6 +192,9 @@ PROPERTY_SETTINGS = settings(
     suppress_health_check=[HealthCheck.too_slow],
 )
 
+# The url_prefixes entry with an authority on a scheme the verbatim property declares.
+VERBATIM_HOST_PREFIX = "goal://host"
+
 # Bias inputs toward URL shapes without giving up raw junk: a sampled prefix puts
 # examples on the absolute / relative / protocol-relative / bare-query parse paths,
 # and the URL-flavored alphabet keeps the suffix dense in delimiters, percent
@@ -206,6 +210,8 @@ url_prefixes = st.sampled_from(
         "https://user:pass@example.com:8443/p;x",
         "relative:/hit",
         "x-custom://host",
+        VERBATIM_HOST_PREFIX,
+        "goal:",
     ]
 )
 url_flavored_text = st.text(
@@ -389,6 +395,21 @@ URL_ACCESSORS = {
 }
 
 
+# Each accessor against the field of the same name of url_components(u, 'raw'), with the same trailing
+# arguments on both sides, all read in one statement; the struct is returned for the caller's own checks.
+def assert_accessors_agree(literal: str, accessors: Iterable[str], extra_args: str = "") -> Any:
+    calls = ", ".join(f"{accessor} := {accessor}({literal}{extra_args})" for accessor in accessors)
+    read = read_json(f"struct_pack(components := url_components({literal}, 'raw'{extra_args}), {calls})")
+    components = read["components"]
+    for accessor in accessors:
+        field = URL_ACCESSORS[accessor]
+        component = None if components is None else components[field]
+        assert (
+            read[accessor] == component
+        ), f"{accessor} is {read[accessor]!r}, the struct field {field} is {component!r}"
+    return components
+
+
 # Accessor/struct agreement (law 4): each accessor is the corresponding url_components(u, 'raw')
 # field on every input — the relative-input NULLs (no scheme/host/port without an authority) and the
 # NULL-for-empty convention included. The accessors exist to skip the other five fields, so this
@@ -400,13 +421,39 @@ URL_ACCESSORS = {
 @example(url="//host/protocol-relative")
 @given(url=url_inputs)
 def test_accessors_agree_with_components(url: str) -> None:
-    literal = sql_literal(url)
-    for accessor, field in URL_ACCESSORS.items():
-        point = SESSION.read(f"{accessor}({literal})")
-        assert not isinstance(point, UrlToolsSession.Errored), f"{accessor} errored: {point.message}"
-        component = SESSION.read(f"(url_components({literal})).{field}")
-        assert not isinstance(component, UrlToolsSession.Errored), f"url_components errored: {component.message}"
-        assert point == component, f"{accessor} is {point!r}, the struct field {field} is {component!r}"
+    assert_accessors_agree(sql_literal(url), URL_ACCESSORS)
+
+
+# The schemes the verbatim properties declare: one the prefixes start inputs with, one they do not.
+VERBATIM_SCHEMES = "['goal', 'autogoal']"
+# The accessors that take the list.
+TAIL_ACCESSORS = ("url_path", "url_query", "url_fragment")
+
+
+# Verbatim tail: with the schemes declared, url_components and the tail accessors stay total and
+# agree field by field; on a listed scheme the path is a suffix of the input — the raw tail, never a
+# re-encoding — and the query and the fragment are absent. Where the generated text after
+# "goal://host" opens with a delimiter, that text is the whole path, so the property reaches a
+# non-NULL path on every such input, the first example among them.
+@PROPERTY_SETTINGS
+@example(url="goal://host/clicked on link Очки href=/search/?q=Очки#x ")
+@example(url="goal:\n//host/p\tq ")
+@example(url="goal://host   ")
+@example(url="/rel?x#y")
+@given(url=url_inputs)
+def test_verbatim_tail_is_a_suffix_of_the_input(url: str) -> None:
+    components = assert_accessors_agree(sql_literal(url), TAIL_ACCESSORS, f", {VERBATIM_SCHEMES}")
+    rest = url[len(VERBATIM_HOST_PREFIX) :] if url.startswith(VERBATIM_HOST_PREFIX) else ""
+    if rest[:1] in ("/", "?", "#"):
+        # After "scheme://host" and a delimiter WHATWG has no failure left, so the input parses.
+        assert components is not None, f"{url!r} did not parse"
+        assert components["scheme"] == "goal", f"{url!r} has a scheme {components['scheme']!r}"
+        assert components["path"] == rest, f"{url!r} has a path {components['path']!r}, its tail is {rest!r}"
+    if components is None or components["scheme"] not in ("goal", "autogoal"):
+        return
+    assert components["query"] is None and components["fragment"] is None, f"{url!r} kept {components!r}"
+    path = components["path"]
+    assert path is None or url.endswith(path), f"{url!r} has a path {path!r} that is not its tail"
 
 
 # Domain containment (law 8): a non-NULL url_domain is a suffix of url_host and carries at least one
@@ -530,6 +577,8 @@ AXIS_FUNCTIONS = [
 def surface_calls(separator: str) -> list[str]:
     sep = sql_literal(separator)
     calls = [f"{accessor}(u)" for accessor in URL_ACCESSORS] + ["url_domain(u)"]
+    calls += [f"{accessor}(u, {VERBATIM_SCHEMES})" for accessor in TAIL_ACCESSORS]
+    calls += [f"url_components(u, '{mode}', {VERBATIM_SCHEMES})" for mode in QUERY_VALUES_MODES]
     for function, args, modes in AXIS_FUNCTIONS:
         calls.append(f"{function}({args})")
         calls += [f"{function}({args}, '{mode}')" for mode in modes]
@@ -598,6 +647,7 @@ PROPERTIES = [
     test_last_map_matches_v1_json,
     test_raw_query_reparses_to_the_same_params,
     test_accessors_agree_with_components,
+    test_verbatim_tail_is_a_suffix_of_the_input,
     test_domain_is_a_suffix_of_the_host,
     test_query_params_loose_total,
     test_loose_is_conservative,

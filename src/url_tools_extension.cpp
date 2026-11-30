@@ -81,6 +81,14 @@ constexpr ValuesAxis QUERY_PARAM_AXIS {"query_param", SCALAR_MODES, std::size(SC
 // query_params_from_string's pair separator.
 constexpr const char *SEPARATOR_PARAMETER = "sep";
 
+// The schemes whose tail after the host is text, not a URL path (docs/adr/0002-analytics-url-model.md).
+constexpr const char *VERBATIM_PATH_SCHEMES_PARAMETER = "verbatim_path_schemes";
+
+// The functions that take it, by name: a bind error names its function.
+constexpr char URL_PATH_NAME[] = "url_path";
+constexpr char URL_QUERY_NAME[] = "url_query";
+constexpr char URL_FRAGMENT_NAME[] = "url_fragment";
+
 // Every occurrence of every key, in arrival order; `next` chains the occurrences that share a
 // key. One collection pass therefore serves all three value modes: 'first' and 'last' read the
 // ends of a chain, 'all' walks it.
@@ -566,45 +574,98 @@ std::optional<std::string_view> NullIfEmpty(std::string_view value) {
 	return value;
 }
 
+// One parsed input as every component reader sees it. `verbatim` says the caller declared its tail
+// after the host verbatim (docs/adr/0002-analytics-url-model.md); only the functions that take
+// verbatim_path_schemes set it, from the scheme.
+struct UrlRow {
+	const ada::url_aggregator &url;
+	bool relative;
+	std::string_view raw;
+	bool verbatim = false;
+};
+
 // One reader per component, shared by the accessors and by url_components' struct: the two spellings
 // of "the scheme of this URL" are the same code, so they cannot drift apart. A relative input has no
 // authority, so scheme, host and port are absent together. A scheme needs no emptiness check: a URL
-// that parses at all carries one.
-using UrlStringField = std::optional<std::string_view> (*)(const ada::url_aggregator &, bool);
+// that parses at all carries one. A verbatim tail is read only here, so it reaches every function the
+// same way: the path is the text, and there is no query or fragment to read out of it.
+using UrlStringField = std::optional<std::string_view> (*)(const UrlRow &);
 
-std::optional<std::string_view> UrlSchemeField(const ada::url_aggregator &url, bool relative) {
-	if (relative) {
+std::optional<std::string_view> UrlSchemeField(const UrlRow &row) {
+	if (row.relative) {
 		return std::nullopt;
 	}
-	return StripTrailingChar(url.get_protocol(), ':');
+	return StripTrailingChar(row.url.get_protocol(), ':');
 }
 
-std::optional<std::string_view> UrlHostField(const ada::url_aggregator &url, bool relative) {
-	if (relative) {
+// A relative input has no scheme of its own — the placeholder is the extension's, never the caller's —
+// so it is never verbatim.
+bool IsVerbatimPathScheme(const std::vector<std::string> &schemes, std::optional<std::string_view> scheme) {
+	return scheme && std::find(schemes.begin(), schemes.end(), *scheme) != schemes.end();
+}
+
+std::optional<std::string_view> UrlHostField(const UrlRow &row) {
+	if (row.relative) {
 		return std::nullopt;
 	}
-	return NullIfEmpty(url.get_hostname());
+	return NullIfEmpty(row.url.get_hostname());
 }
 
-std::optional<std::string_view> UrlPathField(const ada::url_aggregator &url, bool) {
-	return NullIfEmpty(url.get_pathname());
+// WHATWG strips these from both ends of the input before parsing.
+bool IsC0ControlOrSpace(char c) {
+	return static_cast<uint8_t>(c) <= 0x20;
 }
 
-std::optional<std::string_view> UrlQueryField(const ada::url_aggregator &url, bool) {
-	return NullIfEmpty(StripLeadingChar(url.get_search(), '?'));
+// The tail of the raw input after the host, byte for byte: ada's own components are its serialization,
+// which percent-encodes the text, cuts it at '?' and '#' and drops the whitespace WHATWG strips. The
+// input parsed with a scheme, so its first ':' ends that scheme. ada says whether an authority follows;
+// if one does, the two '/' that open it are the next two in the input — WHATWG drops the tabs and
+// newlines between them — and the host ends at the first '/', '?' or '#' after them, as WHATWG ends a
+// non-special authority. Without any of those the host runs to the C0 controls and spaces WHATWG strips
+// from the end, and they are the tail. Without an authority the tail starts right after the ':'.
+std::optional<std::string_view> VerbatimPathField(const ada::url_aggregator &url, std::string_view raw) {
+	auto tail = raw.find(':') + 1;
+	if (url.has_hostname()) {
+		auto second_slash = raw.find('/', raw.find('/', tail) + 1);
+		tail = raw.find_first_of("/?#", second_slash + 1);
+		if (tail == std::string_view::npos) {
+			tail = raw.size();
+			while (tail > second_slash + 1 && IsC0ControlOrSpace(raw[tail - 1])) {
+				tail--;
+			}
+		}
+	}
+	return NullIfEmpty(raw.substr(tail));
 }
 
-std::optional<std::string_view> UrlFragmentField(const ada::url_aggregator &url, bool) {
-	return NullIfEmpty(StripLeadingChar(url.get_hash(), '#'));
+std::optional<std::string_view> UrlPathField(const UrlRow &row) {
+	if (row.verbatim) {
+		return VerbatimPathField(row.url, row.raw);
+	}
+	return NullIfEmpty(row.url.get_pathname());
+}
+
+std::optional<std::string_view> UrlQueryField(const UrlRow &row) {
+	if (row.verbatim) {
+		return std::nullopt;
+	}
+	return NullIfEmpty(StripLeadingChar(row.url.get_search(), '?'));
+}
+
+std::optional<std::string_view> UrlFragmentField(const UrlRow &row) {
+	if (row.verbatim) {
+		return std::nullopt;
+	}
+	return NullIfEmpty(StripLeadingChar(row.url.get_hash(), '#'));
 }
 
 // ada normalizes the port away when it equals the scheme's default (WHATWG), and reports what is
 // left as an already-validated 16-bit decimal — so the conversion cannot fail.
-std::optional<uint16_t> UrlPortField(const ada::url_aggregator &url, bool relative) {
-	if (relative || !url.has_port()) {
+std::optional<uint16_t> UrlPortField(const UrlRow &row) {
+	if (row.relative || !row.url.has_port()) {
 		return std::nullopt;
 	}
-	auto port = url.get_port();
+	auto port = row.url.get_port();
 	uint16_t value = 0;
 	std::from_chars(port.data(), port.data() + port.size(), value);
 	return value;
@@ -648,8 +709,8 @@ std::string ValuesAxisModeList(const ValuesAxis &axis) {
 // arrives as an ENUM and is cast here, through the client's casts as DuckDB's own would be. An
 // unresolved placeholder propagates DuckDB's own "not resolved" error, which defers the bind to
 // EXECUTE; an expression that fails to evaluate propagates its own error.
-std::string BindConstantStringArgument(FunctionBindInput &input, const char *function_name, const char *parameter_name,
-                                       const std::string &expected) {
+Value BindConstantArgument(FunctionBindInput &input, const char *function_name, const char *parameter_name,
+                           const std::string &expected) {
 	// The parameter has a default, so the call always carries it: the binder places a named, positional or
 	// defaulted argument at its signature position, and FindArg reads that position from the signature.
 	// Only a registration without the parameter finds nothing.
@@ -671,9 +732,45 @@ std::string BindConstantStringArgument(FunctionBindInput &input, const char *fun
 		ThrowBinderError(std::string(function_name) + ": " + parameter_name + " must not be NULL, expected " +
 		                 expected);
 	}
+	return *std::move(value);
+}
+
+std::string BindConstantStringArgument(FunctionBindInput &input, const char *function_name, const char *parameter_name,
+                                       const std::string &expected) {
+	auto value = BindConstantArgument(input, function_name, parameter_name, expected);
 	auto &factory = input.GetContext().GetFactory();
-	auto text = value->Cast(factory, factory.CreateType(LogicalTypeId::VARCHAR));
+	auto text = value.Cast(factory, factory.CreateType(LogicalTypeId::VARCHAR));
 	return std::string(text.Get<varchar_t>().view());
+}
+
+// The schemes in the lower case ada gives every scheme, so a match ignores case. A special scheme is a
+// caller bug: its tail is always a URL path, and its host ends by rules of its own ('\\' as '/', no "//"
+// needed), which the raw tail does not follow. The bind pass sees the list already cast to VARCHAR[].
+std::vector<std::string> BindVerbatimPathSchemes(FunctionBindInput &input, const char *function_name) {
+	const std::string expected = "a list of schemes";
+	auto list = BindConstantArgument(input, function_name, VERBATIM_PATH_SCHEMES_PARAMETER, expected);
+	auto count = list.GetChildCount();
+	std::vector<std::string> schemes;
+	schemes.reserve(count);
+	for (idx_t index = 0; index < count; index++) {
+		auto element = list.GetChild(index);
+		if (element.IsNull()) {
+			ThrowBinderError(std::string(function_name) + ": " + VERBATIM_PATH_SCHEMES_PARAMETER +
+			                 " must not contain NULL, expected " + expected);
+		}
+		std::string scheme(element.Get<varchar_t>().view());
+		for (auto &c : scheme) {
+			if (c >= 'A' && c <= 'Z') {
+				c = static_cast<char>(c - 'A' + 'a');
+			}
+		}
+		if (ada::scheme::is_special(scheme)) {
+			ThrowBinderError(std::string(function_name) + ": " + VERBATIM_PATH_SCHEMES_PARAMETER + " must not hold '" +
+			                 scheme + "', a special scheme always has a URL path");
+		}
+		schemes.push_back(std::move(scheme));
+	}
+	return schemes;
 }
 
 std::string BindValuesAxisArgument(FunctionBindInput &input, const ValuesAxis &axis) {
@@ -722,6 +819,28 @@ void BindQueryValues(ScalarFunction::BindInput &input) {
 	input.SetBindData<QueryValuesBindData>(QueryValuesBindData {BindQueryValuesMode(input, AXIS)});
 }
 
+struct UrlComponentsBindData {
+	QueryValuesMode mode;
+	std::vector<std::string> verbatim_path_schemes;
+
+	bool operator==(const UrlComponentsBindData &other) const {
+		return mode == other.mode && verbatim_path_schemes == other.verbatim_path_schemes;
+	}
+};
+
+void BindUrlComponents(ScalarFunction::BindInput &input) {
+	const auto &axis = URL_COMPONENTS_AXIS;
+	input.SetBindData<UrlComponentsBindData>(
+	    UrlComponentsBindData {BindQueryValuesMode(input, axis), BindVerbatimPathSchemes(input, axis.function_name)});
+}
+
+// The bind data of the tail accessors is the list itself: a vector compares as the engine needs.
+// The function's name is a template argument because it names the caller's errors.
+template <const char *FUNCTION_NAME>
+void BindVerbatimPathSchemesOnly(ScalarFunction::BindInput &input) {
+	input.SetBindData<std::vector<std::string>>(BindVerbatimPathSchemes(input, FUNCTION_NAME));
+}
+
 struct QueryParamsFromStringBindData {
 	QueryValuesMode mode;
 	std::string separator;
@@ -758,12 +877,13 @@ std::string_view VarcharArgument(const VectorView &view, idx_t row) {
 	return view.Data<varchar_t>()[view.SelAt(row)].view();
 }
 
-// url_components(url [, query_values]) -> STRUCT(scheme, host, port, path, query VARCHAR | query_params MAP,
-// fragment). Total over arbitrary input: unparseable values yield a NULL row instead of an error, so one junk
-// value cannot fail a whole scan.
+// url_components(url [, query_values [, verbatim_path_schemes]]) -> STRUCT(scheme, host, port, path, query VARCHAR |
+// query_params MAP, fragment). Total over arbitrary input: unparseable values yield a NULL row instead of an error, so
+// one junk value cannot fail a whole scan.
 void UrlComponentsScalarFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
-	auto mode = input.GetBindData<QueryValuesBindData>().mode;
+	auto &bind_data = input.GetBindData<UrlComponentsBindData>();
+	auto mode = bind_data.mode;
 	auto urls = input.GetArg(0).GetView();
 	auto count = input.GetRowCount();
 	auto result = input.GetResult();
@@ -812,26 +932,28 @@ void UrlComponentsScalarFun(ScalarFunction::ExecInput &input) {
 			write_null_row(row);
 			continue;
 		}
-		auto &url = *parsed.url;
+		UrlRow url {*parsed.url, parsed.relative, raw};
+		auto scheme_text = UrlSchemeField(url);
+		url.verbatim = IsVerbatimPathScheme(bind_data.verbatim_path_schemes, scheme_text);
 
 		row_validity.SetValid(row);
-		scheme.Write(row, UrlSchemeField(url, parsed.relative));
-		host.Write(row, UrlHostField(url, parsed.relative));
-		auto port = UrlPortField(url, parsed.relative);
+		scheme.Write(row, scheme_text);
+		host.Write(row, UrlHostField(url));
+		auto port = UrlPortField(url);
 		if (port) {
 			ports[row] = *port;
 			port_validity.SetValid(row);
 		} else {
 			port_validity.SetInvalid(row);
 		}
-		path.Write(row, UrlPathField(url, parsed.relative));
-		auto query_text = UrlQueryField(url, parsed.relative);
+		path.Write(row, UrlPathField(url));
+		auto query_text = UrlQueryField(url);
 		if (query) {
 			query->Write(row, query_text);
 		} else {
 			UrlToolsWriteQueryParamsMap(*query_params, row, query_text.value_or(std::string_view()), "&", local_state);
 		}
-		fragment.Write(row, UrlFragmentField(url, parsed.relative));
+		fragment.Write(row, UrlFragmentField(url));
 	}
 
 	if (query_params) {
@@ -947,17 +1069,28 @@ void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
 // What they do NOT do is why they exist: one parse, one field read, no query parsing, no map, no
 // struct — the cost of url_components(url, 'raw') without the five fields the caller did not ask for.
 // Each equals that struct's field on every input because both read it through the same function.
-template <UrlStringField GetField>
+// The accessors of the tail after the host also take verbatim_path_schemes, which their bind reads
+// into the bind data; the executor is handed only the url column.
+template <UrlStringField GetField, bool TAKES_VERBATIM_PATH_SCHEMES>
 void UrlStringAccessorFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
-	auto heap = input.GetResult().GetHeap();
+	const std::vector<std::string> *schemes = nullptr;
+	if constexpr (TAKES_VERBATIM_PATH_SCHEMES) {
+		schemes = &input.GetBindData<std::vector<std::string>>();
+	}
+	auto result = input.GetResult();
+	auto heap = result.GetHeap();
 	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t>(
-	    input, [&](const varchar_t &url) -> std::optional<varchar_t> {
+	    input.GetArg(0), result, input.GetRowCount(), [&](const varchar_t &url) -> std::optional<varchar_t> {
 		    auto parsed = UrlToolsParseInput(url.view(), local_state);
 		    if (!parsed.url) {
 			    return std::nullopt;
 		    }
-		    auto field = GetField(*parsed.url, parsed.relative);
+		    UrlRow row {*parsed.url, parsed.relative, url.view()};
+		    if (schemes && !schemes->empty()) {
+			    row.verbatim = IsVerbatimPathScheme(*schemes, UrlSchemeField(row));
+		    }
+		    auto field = GetField(row);
 		    if (!field) {
 			    return std::nullopt;
 		    }
@@ -975,7 +1108,7 @@ void UrlPortScalarFun(ScalarFunction::ExecInput &input) {
 		    if (!parsed.url) {
 			    return std::nullopt;
 		    }
-		    return UrlPortField(*parsed.url, parsed.relative);
+		    return UrlPortField(UrlRow {*parsed.url, parsed.relative, url.view()});
 	    });
 }
 
@@ -994,7 +1127,7 @@ void UrlDomainScalarFun(ScalarFunction::ExecInput &input) {
 		    if (!parsed.url || parsed.url->host_type != ada::url_host_type::DEFAULT) {
 			    return std::nullopt;
 		    }
-		    auto host = UrlHostField(*parsed.url, parsed.relative);
+		    auto host = UrlHostField(UrlRow {*parsed.url, parsed.relative, url.view()});
 		    auto domain = host ? duckdb::UrlToolsRegistrableDomain(*host) : std::nullopt;
 		    if (!domain) {
 			    return std::nullopt;
@@ -1035,13 +1168,16 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	// quietly answer NULL instead of failing. A NULL input still yields NULL, written by the function.
 	// Where the result type comes from the axis, ANY is the registration-time placeholder and the
 	// resolve-types callback names the real one.
+	auto varchar_list = factory.ParseType("VARCHAR[]");
+	auto no_schemes = Value::CreateList(factory, varchar);
 	auto url_components = UrlToolsFunction(factory, "url_components", UrlComponentsScalarFun);
 	url_components.SetResolveTypesCallback(ResolveUrlComponentsType)
-	    .SetBindCallback(BindQueryValues<URL_COMPONENTS_AXIS>)
+	    .SetBindCallback(BindUrlComponents)
 	    .SetNullHandling(FunctionNullHandling::SPECIAL);
 	url_components.GetSignature()
 	    .AddParameter("url", varchar)
 	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "raw"))
+	    .AddParameter(VERBATIM_PATH_SCHEMES_PARAMETER, varchar_list, no_schemes)
 	    .SetReturnType(any);
 	extension.Register(url_components);
 
@@ -1088,19 +1224,34 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	    .SetReturnType(varchar);
 	extension.Register(query_param);
 
-	// The accessors have no axis and no bind: their result type is fixed, and NULL input yielding NULL
-	// is exactly the default null handling.
+	// The accessors of the tail after the host take the verbatim schemes, which the bind reads.
+	auto register_tail_accessor = [&](const char *name, ScalarFunction::ExecCallback exec,
+	                                  ScalarFunction::BindCallback bind) {
+		auto accessor = UrlToolsFunction(factory, name, exec);
+		accessor.SetBindCallback(bind).SetNullHandling(FunctionNullHandling::SPECIAL);
+		accessor.GetSignature()
+		    .AddParameter("url", varchar)
+		    .AddParameter(VERBATIM_PATH_SCHEMES_PARAMETER, varchar_list, no_schemes)
+		    .SetReturnType(varchar);
+		extension.Register(accessor);
+	};
+	register_tail_accessor(URL_PATH_NAME, UrlStringAccessorFun<UrlPathField, true>,
+	                       BindVerbatimPathSchemesOnly<URL_PATH_NAME>);
+	register_tail_accessor(URL_QUERY_NAME, UrlStringAccessorFun<UrlQueryField, true>,
+	                       BindVerbatimPathSchemesOnly<URL_QUERY_NAME>);
+	register_tail_accessor(URL_FRAGMENT_NAME, UrlStringAccessorFun<UrlFragmentField, true>,
+	                       BindVerbatimPathSchemesOnly<URL_FRAGMENT_NAME>);
+
+	// The other accessors have no argument besides the url and no bind: their result type is fixed, and
+	// NULL input yielding NULL is exactly the default null handling.
 	auto usmallint = factory.CreateType(LogicalTypeId::USMALLINT);
 	auto register_accessor = [&](const char *name, ScalarFunction::ExecCallback exec, const LogicalType &return_type) {
 		auto accessor = UrlToolsFunction(factory, name, exec);
 		accessor.GetSignature().AddParameter("url", varchar).SetReturnType(return_type);
 		extension.Register(accessor);
 	};
-	register_accessor("url_scheme", UrlStringAccessorFun<UrlSchemeField>, varchar);
-	register_accessor("url_host", UrlStringAccessorFun<UrlHostField>, varchar);
+	register_accessor("url_scheme", UrlStringAccessorFun<UrlSchemeField, false>, varchar);
+	register_accessor("url_host", UrlStringAccessorFun<UrlHostField, false>, varchar);
 	register_accessor("url_port", UrlPortScalarFun, usmallint);
-	register_accessor("url_path", UrlStringAccessorFun<UrlPathField>, varchar);
-	register_accessor("url_query", UrlStringAccessorFun<UrlQueryField>, varchar);
-	register_accessor("url_fragment", UrlStringAccessorFun<UrlFragmentField>, varchar);
 	register_accessor("url_domain", UrlDomainScalarFun, varchar);
 }

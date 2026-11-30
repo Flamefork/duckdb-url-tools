@@ -1,0 +1,196 @@
+# name: test/sql/verbatim_path_schemes.test
+# description: verbatim_path_schemes hands the tail after the host over as text for the listed schemes
+# group: [sql]
+
+require url_tools
+
+# A web-analytics goal is not an address: its tail is a name the site owner wrote. Without the option it
+# is encoded and cut at '?' and '#'; with it the path is the whole tail, byte for byte.
+query III
+SELECT url_path('goal://shop.ru/clicked on link Очки href=/search/?q=Очки#x', verbatim_path_schemes := ['goal', 'autogoal']),
+       url_query('goal://shop.ru/clicked on link Очки href=/search/?q=Очки#x', verbatim_path_schemes := ['goal', 'autogoal']),
+       url_fragment('goal://shop.ru/clicked on link Очки href=/search/?q=Очки#x', verbatim_path_schemes := ['goal', 'autogoal']);
+----
+/clicked on link Очки href=/search/?q=Очки#x	NULL	NULL
+
+query III
+SELECT url_path('goal://shop.ru/clicked on link Очки href=/search/?q=Очки#x'),
+       url_query('goal://shop.ru/clicked on link Очки href=/search/?q=Очки#x'),
+       url_fragment('goal://shop.ru/clicked on link Очки href=/search/?q=Очки#x');
+----
+/clicked%20on%20link%20%D0%9E%D1%87%D0%BA%D0%B8%20href=/search/	q=%D0%9E%D1%87%D0%BA%D0%B8	x
+
+# The struct reads the same: scheme, host and port as without the option, the query and the fragment
+# absent — an empty map where the query_values mode parses parameters.
+query I
+SELECT url_components('goal://shop.ru/a?b#c', 'last', ['goal']);
+----
+{'scheme': goal, 'host': shop.ru, 'port': NULL, 'path': /a?b#c, 'query_params': {}, 'fragment': NULL}
+
+query I
+SELECT url_components('goal://shop.ru:8080/a?b#c', verbatim_path_schemes := ['goal']);
+----
+{'scheme': goal, 'host': shop.ru, 'port': 8080, 'path': /a?b#c, 'query': NULL, 'fragment': NULL}
+
+query I
+SELECT url_components('goal://shop.ru/a?b=1&b=2#c', 'all', ['goal']).query_params;
+----
+{}
+
+# A positional list is the named one, on every function that takes it.
+query IIII
+SELECT url_path('goal://s.ru/a?b#c', ['goal']) = url_path('goal://s.ru/a?b#c', verbatim_path_schemes := ['goal']),
+       url_query('goal://s.ru/a?b#c', ['goal']) IS NOT DISTINCT FROM url_query('goal://s.ru/a?b#c', verbatim_path_schemes := ['goal']),
+       url_fragment('goal://s.ru/a?b#c', ['goal']) IS NOT DISTINCT FROM url_fragment('goal://s.ru/a?b#c', verbatim_path_schemes := ['goal']),
+       url_components('goal://s.ru/a?b#c', 'raw', ['goal']) = url_components('goal://s.ru/a?b#c', verbatim_path_schemes := ['goal']);
+----
+true	true	true	true
+
+# Named after query_values, or before it.
+query I
+SELECT url_components('goal://s.ru/a?b#c', verbatim_path_schemes := ['goal'], query_values := 'first');
+----
+{'scheme': goal, 'host': s.ru, 'port': NULL, 'path': /a?b#c, 'query_params': {}, 'fragment': NULL}
+
+# Where the tail starts. The host ends where WHATWG ends a non-special authority — at the first '/', '?'
+# or '#' — and the port goes with it; without '//' there is no host and the tail is everything after ':'.
+query IIIIII
+SELECT url_path('AUTOGOAL://shop.ru?x', verbatim_path_schemes := ['goal', 'autogoal']),
+       url_path('goal://shop.ru#x', verbatim_path_schemes := ['goal']),
+       url_path('goal://shop.ru:8080/x', verbatim_path_schemes := ['goal']),
+       url_path('goal:///lead', verbatim_path_schemes := ['goal']),
+       url_path('goal:a?b', verbatim_path_schemes := ['goal']),
+       url_path('goal://us er@host/x', verbatim_path_schemes := ['goal']);
+----
+?x	#x	/x	/lead	a?b	/x
+
+# Up to the host the input is read as WHATWG reads it, tabs and newlines skipped and leading blanks
+# stripped; from the host on, every byte stays — the trailing spaces and tabs WHATWG would drop included.
+query IIII
+SELECT url_path('goal:' || chr(10) || '//host/path', verbatim_path_schemes := ['goal']),
+       url_path(' goal://ho' || chr(9) || 'st/p' || chr(9) || 'q ', verbatim_path_schemes := ['goal']) = '/p' || chr(9) || 'q ',
+       url_path('goal://shop.ru/name  ', verbatim_path_schemes := ['goal']) = '/name  ',
+       url_path('goal://host   ', verbatim_path_schemes := ['goal']) = '   ';
+----
+/path	true	true	true
+
+# An empty tail is no path, as everywhere else.
+query II
+SELECT url_path('goal://shop.ru', verbatim_path_schemes := ['goal']),
+       url_path('goal:', verbatim_path_schemes := ['goal']);
+----
+NULL	NULL
+
+# Scheme and host are the parser's, so a host ada rejects is a NULL row with or without the option.
+query II
+SELECT url_path('goal://host with space/x', verbatim_path_schemes := ['goal']),
+       url_components('goal://host with space/x', verbatim_path_schemes := ['goal']);
+----
+NULL	NULL
+
+# The scheme matches in any case on either side.
+query II
+SELECT url_path('Goal://s.ru/a?b', verbatim_path_schemes := ['GOAL']),
+       url_path('goal://s.ru/a?b', verbatim_path_schemes := ['GoAl']);
+----
+/a?b	/a?b
+
+# A scheme off the list is read as a URL: a deeplink keeps its parameters.
+query II
+SELECT url_query('myapp://open?screen=cart', verbatim_path_schemes := ['goal']),
+       url_path('myapp://open?screen=cart', verbatim_path_schemes := ['goal']);
+----
+screen=cart	NULL
+
+# A relative input is parsed under a placeholder scheme of the extension's; naming that scheme does not
+# make the input verbatim.
+query II
+SELECT url_path('/rel?x#y', verbatim_path_schemes := ['relative']),
+       url_query('/rel?x#y', verbatim_path_schemes := ['relative']);
+----
+/rel	x
+
+# An element that cannot be a scheme simply matches nothing.
+query II
+SELECT url_path('goal://s.ru/a?b', verbatim_path_schemes := ['', 'goal://']),
+       url_query('goal://s.ru/a?b', verbatim_path_schemes := ['', 'goal://']);
+----
+/a	b
+
+# The empty list is the default: the call without the option.
+query IIII
+SELECT url_path('goal://s.ru/a b?c#d', verbatim_path_schemes := []) = url_path('goal://s.ru/a b?c#d'),
+       url_query('goal://s.ru/a b?c#d', verbatim_path_schemes := []) = url_query('goal://s.ru/a b?c#d'),
+       url_fragment('goal://s.ru/a b?c#d', verbatim_path_schemes := []) = url_fragment('goal://s.ru/a b?c#d'),
+       url_components('goal://s.ru/a b?c#d', 'raw', []) = url_components('goal://s.ru/a b?c#d');
+----
+true	true	true	true
+
+# NULL, empty and junk input with a non-empty list: NULL, never an error, on every function and in both
+# call forms.
+query IIIIIIII
+SELECT url_path(u, verbatim_path_schemes := ['goal']), url_path(u, ['goal']),
+       url_query(u, verbatim_path_schemes := ['goal']), url_query(u, ['goal']),
+       url_fragment(u, verbatim_path_schemes := ['goal']), url_fragment(u, ['goal']),
+       url_components(u, verbatim_path_schemes := ['goal']), url_components(u, 'last', ['goal'])
+FROM (VALUES (NULL), (''), ('%%%'), ('::::'), ('goal://host with space/x')) t(u);
+----
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# A column of listed and unlisted schemes, NULLs between them: each row reads its own way.
+query IIII
+SELECT url_path(u, verbatim_path_schemes := ['goal', 'autogoal']),
+       url_query(u, verbatim_path_schemes := ['goal', 'autogoal']),
+       url_fragment(u, verbatim_path_schemes := ['goal', 'autogoal']),
+       (url_components(u, 'first', ['goal', 'autogoal'])).query_params
+FROM (VALUES (1, 'goal://s.ru/a b?c=1#d'), (2, 'https://s.ru/a b?c=1#d'), (3, NULL), (4, 'autogoal://s.ru/x?y'), (5, '/p?c=2'))
+    t(i, u)
+ORDER BY i;
+----
+/a b?c=1#d	NULL	NULL	{}
+/a%20b	c=1	d	{c=1}
+NULL	NULL	NULL	NULL
+/x?y	NULL	NULL	{}
+/p	c=2	NULL	{c=2}
+
+# The caller's mistakes are loud, at bind: the list is a constant, not NULL, without NULL elements and
+# without a special scheme, whose tail is always a URL path.
+statement error
+SELECT url_path('goal://s.ru/a', verbatim_path_schemes := NULL);
+----
+Binder Error: url_path: verbatim_path_schemes must not be NULL, expected a list of schemes
+
+statement error
+SELECT url_query('goal://s.ru/a', verbatim_path_schemes := ['goal', NULL]);
+----
+Binder Error: url_query: verbatim_path_schemes must not contain NULL, expected a list of schemes
+
+statement error
+SELECT url_fragment(u, verbatim_path_schemes := [u]) FROM (VALUES ('goal')) t(u);
+----
+Binder Error: url_fragment: verbatim_path_schemes must be a constant, a list of schemes
+
+statement error
+SELECT url_components('https://s.ru/a', verbatim_path_schemes := ['HTTPS']);
+----
+Binder Error: url_components: verbatim_path_schemes must not hold 'https', a special scheme always has a URL path
+
+statement error
+SELECT url_path('https://s.ru/a', ['goal', 'file']);
+----
+Binder Error: url_path: verbatim_path_schemes must not hold 'file', a special scheme always has a URL path
+
+# Only the functions whose answer it changes take the option.
+statement error
+SELECT url_host('goal://s.ru/a', verbatim_path_schemes := ['goal']);
+----
+Binder Error: No function matches the given name and argument types
+
+statement error
+SELECT query_params('goal://s.ru/a?b=1', verbatim_path_schemes := ['goal']);
+----
+Binder Error: No function matches the given name and argument types

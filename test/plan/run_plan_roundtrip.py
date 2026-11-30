@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory
 # the load-bearing shape: a constant one folds away in any pipeline that optimizes before it
 # serializes, taking the function expression out of the plan with it.
 SETUP = [
-    "CREATE TABLE t AS SELECT 'a=1|a=2|b=3' AS qs, 'https://e.com/p?a=1&a=2&b=3#f' AS u;",
+    "CREATE TABLE t AS SELECT 'a=1|a=2|b=3' AS qs, 'https://e.com/p?a=1&a=2&b=3#f' AS u, 'goal://e.com/a?b#c' AS g;",
 ]
 
 CASES = [
@@ -44,6 +44,19 @@ CASES = [
     ("query_params named axis", "SELECT query_params(u, query_values := 'last') AS m FROM t;"),
     ("query_params_loose named axis", "SELECT query_params_loose(u, query_values := 'last') AS m FROM t;"),
     ("query_param named axis", "SELECT query_param(u, 'a', query_values := 'first') AS v FROM t;"),
+    # The scheme list sits after the axis on url_components and is the only optional of the tail
+    # accessors; lost on re-bind, the goal's tail would be cut back into path, query and fragment.
+    ("url_components positional schemes", "SELECT url_components(g, 'first', ['goal']) AS c FROM t;"),
+    (
+        "url_components named schemes before the axis",
+        "SELECT url_components(g, verbatim_path_schemes := ['goal'], query_values := 'last') AS c FROM t;",
+    ),
+    ("url_path named schemes", "SELECT url_path(g, verbatim_path_schemes := ['goal']) AS p FROM t;"),
+    ("url_path positional schemes", "SELECT url_path(g, ['goal']) AS p FROM t;"),
+    ("url_query named schemes", "SELECT url_query(g, verbatim_path_schemes := ['goal']) AS q FROM t;"),
+    ("url_query positional schemes", "SELECT url_query(g, ['goal']) AS q FROM t;"),
+    ("url_fragment named schemes", "SELECT url_fragment(g, verbatim_path_schemes := ['goal']) AS f FROM t;"),
+    ("url_fragment positional schemes", "SELECT url_fragment(g, ['goal']) AS f FROM t;"),
     # An argument of another type is cast to VARCHAR by DuckDB; the cast has to stay on the axis.
     (
         "named ENUM axis",

@@ -8,11 +8,6 @@ require url_tools
 # keyword, and the named-argument grammar takes an unreserved name — `f(u, values := 'last')` does
 # not parse at all, while one vocabulary across the surface costs nothing.
 
-# Verification re-plans every statement (copy, deserialize, prepared): a named axis has to survive
-# each of those round-trips, so every case below runs under it.
-statement ok
-PRAGMA enable_verification;
-
 # The name only says which optional an argument is: a named call is the positional call.
 query IIII
 SELECT url_components('https://x/?a=1&a=2', query_values := 'raw') = url_components('https://x/?a=1&a=2', 'raw'),

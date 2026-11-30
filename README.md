@@ -117,8 +117,9 @@ SELECT CAST(query_params_from_string('utm_source=yandex&plus=a+b', query_values 
 
 Parse a URL:
 
-- [`url_components(url[, query_values])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
+- [`url_components(url[, query_values[, verbatim_path_schemes]])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
 - [`url_scheme`, `url_host`, `url_port`, `url_path`, `url_query`, `url_fragment`](#component-accessors) — one component, without the struct.
+- [`verbatim_path_schemes`](#verbatim-path-schemes) — schemes whose tail after the host is text, not a URL path.
 - [`url_domain(url)`](#url_domain) — the registrable domain (eTLD+1) of the URL's host, from a compiled-in Public Suffix List.
 
 Extract query parameters:
@@ -156,7 +157,7 @@ SELECT (url_components('https://example.com/?utm_source=duckdb', 'last')).query_
 
 ### Component accessors
 
-`url_scheme(url)`, `url_host(url)`, `url_path(url)`, `url_query(url)`, `url_fragment(url)` → `VARCHAR`, and `url_port(url)` → `USMALLINT`.
+`url_scheme(url)`, `url_host(url)`, `url_path(url[, verbatim_path_schemes])`, `url_query(url[, verbatim_path_schemes])`, `url_fragment(url[, verbatim_path_schemes])` → `VARCHAR`, and `url_port(url)` → `USMALLINT`.
 
 Each accessor returns one component of a URL. It does not build the struct and does not touch the query parameters. Use these functions when you read a single field.
 
@@ -168,7 +169,27 @@ SELECT url_path('/search?q=1'), url_scheme('/search?q=1'), url_query('https://ex
 -- /search, NULL, NULL
 ```
 
-Each accessor is exactly the field of `url_components(url)` that has the same name, `NULL`s included. `url_scheme`, `url_host`, and `url_port` are `NULL` for a relative path. Each component that the URL does not have is `NULL`. Each accessor is `NULL` for input that does not parse.
+Each accessor is exactly the field of `url_components(url)` that has the same name, `NULL`s included — with a `verbatim_path_schemes` list, the field of `url_components` given the same list. `url_scheme`, `url_host`, and `url_port` are `NULL` for a relative path. Each component that the URL does not have is `NULL`. Each accessor is `NULL` for input that does not parse.
+
+### Verbatim path schemes
+
+`verbatim_path_schemes := [...]` is an optional `VARCHAR[]` of `url_components`, `url_path`, `url_query`, and `url_fragment`: the functions whose answer it changes. For a URL whose scheme is in the list (in any case), the path is the whole tail of the input after the host, byte for byte — `?`, `#`, spaces, and non-ASCII included, nothing encoded. The query and the fragment are `NULL`, and in a parsing `query_values` mode `query_params` is an empty `MAP`. The scheme, the host, and the port are read as without the option. Use it for pseudo-URLs whose tail is a name rather than a path, such as web-analytics goals `goal://site/<goal name>`:
+
+```sql
+SELECT url_path('goal://shop.com/clicked on link Glasses href=/search/?q=glasses#x', verbatim_path_schemes := ['goal', 'autogoal']);
+-- /clicked on link Glasses href=/search/?q=glasses#x
+
+SELECT url_path('goal://shop.com/clicked on link Glasses href=/search/?q=glasses#x');
+-- /clicked%20on%20link%20Glasses%20href=/search/
+
+SELECT url_components('goal://shop.com/a?b#c', 'last', ['goal']);
+-- {'scheme': goal, 'host': shop.com, 'port': NULL, 'path': /a?b#c, 'query_params': {}, 'fragment': NULL}
+
+SELECT url_query('myapp://open?screen=cart', verbatim_path_schemes := ['goal']);
+-- screen=cart
+```
+
+Up to the host the input is read as a URL: leading spaces and control characters are skipped, and so are tabs and newlines before the host ends (`'goal:' || chr(10) || '//host/path'` has the path `/path`). The host ends at the first `/`, `?`, or `#` after `scheme://`; a host with none of them runs to the end of the input, and the spaces and control characters after it are the tail (`'goal://host   '` has the path `'   '`). Without `//` the tail is everything after `scheme:`. An empty tail is `NULL`. A URL off the list is read as a URL, so a deeplink keeps its parameters. The list is a constant of the call; a `NULL` list, a `NULL` element, and a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`, whose tail is always a URL path) are bind errors. The default is the empty list.
 
 ### `url_domain`
 
