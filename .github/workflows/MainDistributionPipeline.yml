@@ -32,12 +32,37 @@ jobs:
       # - windows_amd64_mingw: extension-ci-tools builds it with GCC 10 from Rtools42, whose libstdc++
       #   cannot compile the vendored ada (constexpr url::get_pathname() converts std::string to
       #   std::string_view, which is not constexpr there).
-      # - wasm_mvp, wasm_eh, wasm_threads: DuckDB links the wasm side module with a separate emcc call
-      #   that takes only the extension's LINKED_LIBS, not target_link_libraries
-      #   (duckdb/extension/extension_build_tools.cmake), so the module would ship without the
-      #   duckdb::cxx wrapper and fail on its first call while CI, which never loads it, stays green.
-      #   Wasm needs the link fixed and a load test first.
-      exclude_archs: 'windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+      #
+      # The three Wasm platforms are built here, and the wasm-load-test job below also loads the
+      # wasm_eh build; wasm_mvp and wasm_threads are only built.
+      exclude_archs: 'windows_amd64_mingw'
+
+  # The distribution workflow builds the Wasm modules but never loads them, so a module that links
+  # but cannot load (the duckdb::cxx wrapper left out of the side module once) would ship green. This
+  # job loads the wasm_eh build into DuckDB-Wasm under Node and runs queries, one of them through a C++
+  # exception thrown and caught inside the module (test/wasm/load_test.cjs). The engine is pinned
+  # in test/wasm/package.json to a build of the same DuckDB commit as duckdb_version above, and
+  # installed from the committed lockfile, so a third-party release cannot change what it runs.
+  wasm-load-test:
+    name: Wasm load test
+    needs: duckdb-stable-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          # The name carries duckdb_version; the pattern matches the one wasm_eh artifact of this run,
+          # which the action unpacks straight into path.
+          pattern: url_tools-*-extension-wasm_eh
+          path: wasm_eh
+      - name: Install DuckDB-Wasm
+        working-directory: test/wasm
+        run: npm ci
+      - name: Load url_tools into DuckDB-Wasm
+        run: node test/wasm/load_test.cjs wasm_eh/url_tools.duckdb_extension.wasm
 
   code-quality-check:
     name: Code Quality Check

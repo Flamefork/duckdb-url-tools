@@ -6,6 +6,7 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 
 # Default to the Ninja generator locally (faster configure + incremental rebuilds). CI already
 # sets GEN=ninja in its environment, so ?= leaves CI untouched and only changes the local default.
+# The Wasm targets take Unix Makefiles instead: see the override after the include.
 GEN ?= ninja
 
 # DuckDB 2.0 versions a build by commit hash unless told its version, and the PyPI duckdb package
@@ -17,6 +18,22 @@ OVERRIDE_GIT_DESCRIBE ?= $(shell git --git-dir=$(DUCKDB_SRCDIR)/.git tag --point
 
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
+
+# The ci-tools Wasm recipes configure with $(GENERATOR) but always build with `emmake make`, which
+# finds no Makefile in a Ninja tree ("No targets specified and no makefile found"). GENERATOR is
+# computed from GEN when the include is parsed, so overriding GEN per target comes too late: override
+# GENERATOR itself, for the Wasm targets and the Wasm configuration step they depend on, naming the
+# generator `emmake make` needs rather than leaving the choice to CMake (CMAKE_GENERATOR in the
+# environment would pick Ninja again). Per target, so a native goal in the same make call keeps Ninja.
+wasm_mvp wasm_eh wasm_threads extension_configuration_wasm: GENERATOR=-G "Unix Makefiles"
+
+# The ci-tools wasm_threads recipe compiles with $(WASM_COMPILE_TIME_EH_FLAGS), which the pinned
+# ci-tools never defines, so the threads module came out without C++ exceptions: the duckdb::cxx
+# wrapper, which throws and catches inside the module, then reported every bind error as
+# "Invalid Error". DuckDB-Wasm builds its threads engine with the same exception flags as the wasm_eh
+# one. duckdb/extension-ci-tools#465 points the recipe at WASM_CXX_EH_FLAGS on main; drop this once
+# the ci-tools version CI pins carries it.
+wasm_threads: WASM_COMPILE_TIME_EH_FLAGS = $(WASM_CXX_EH_FLAGS)
 
 # The ci-tools tidy-check passes clang-tidy the file and header filter '$(PROJ_DIR)src/.*/', which
 # matches only files in subdirectories of src/: both translation units sit directly in src/, so the CI
@@ -89,6 +106,14 @@ $(WPT_TARGETS): wpt_%: $(HARNESS_CLI)
 	$(HARNESS_CLI_ENV) uv run --frozen test/wpt/run_wpt_corpus.py
 $(PROPERTY_TARGETS): property_%: $(HARNESS_CLI)
 	$(HARNESS_CLI_ENV) uv run --frozen test/property/url_tools_property.py
+
+# The Wasm load test against a local wasm_eh build (`make wasm_eh` first, with emsdk on PATH), as the
+# wasm-load-test CI job runs it against the CI artifact. Not part of verify: it needs emsdk and Node.
+WASM_EH_EXTENSION = build/wasm_eh/extension/$(EXT_NAME)/$(EXT_NAME).duckdb_extension.wasm
+.PHONY: wasm_load_test
+wasm_load_test: $(WASM_EH_EXTENSION)
+	cd test/wasm && npm ci --prefer-offline
+	node test/wasm/load_test.cjs $<
 
 # Aggregate local pre-PR gate; first, a quick check that the test targets hand the runner the arguments
 # above. The legs are recipe steps rather than prerequisites because make runs

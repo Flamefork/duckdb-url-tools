@@ -129,3 +129,21 @@ the exact deviation, so a new mismatch — or one of these inputs deviating
 *differently* — still fails the run. It is a tripwire, not an exemption: if an
 allowlisted case starts matching WPT (an ada bump caught up) the runner fails and
 tells you to delete the entry.
+
+## Wasm load test (non-SQLLogic)
+
+```bash
+uv run make wasm_eh && uv run make wasm_load_test
+```
+
+Needs emsdk on `PATH`, at the version the Wasm job of the pinned extension-ci-tools sets up, and
+Node. `test/wasm/load_test.cjs` loads the `wasm_eh` build into DuckDB-Wasm — the npm package pinned
+in `test/wasm/package.json`, installed from its lockfile — and runs two checks: `url_host`
+returns its value, and a `PREPARE` with a placeholder axis defers its bind to `EXECUTE`, which
+returns the value. Every harness above runs against a native build, and the distribution pipeline
+only builds the Wasm modules; this is the one check that a module loads. It fails on what a build
+cannot show: wrapper symbols left unresolved in the side module, an entrypoint DuckDB-Wasm does not
+find, a footer the engine refuses, a C++ exception that cannot end inside the module (the bind
+error of the placeholder is one the wrapper throws and catches). CI runs it as the
+`wasm-load-test` job on the `wasm_eh` artifact of the distribution pipeline; `wasm_mvp` and
+`wasm_threads` are built, not loaded. `verify` does not run it.

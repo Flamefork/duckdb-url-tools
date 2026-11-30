@@ -49,6 +49,23 @@ target_compile_definitions(${LOADABLE_EXTENSION_NAME}
 target_link_libraries(${EXTENSION_NAME} duckdb_cpp_api)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} duckdb_cpp_api_loadable)
 
+# The Wasm side module takes the wrapper's visibility, which tools/cpp sets to
+# hidden. A C++ symbol defined in both — the duckdb::cxx exception destructor,
+# an inline weak definition — otherwise comes hidden from the wrapper's objects
+# and default from ours, and the linker resolves the two kinds of reference to
+# different table slots: the wrapper hands __cxa_throw a slot holding a function
+# of another signature, and ending the catch of any duckdb::cxx exception traps
+# with "function signature mismatch" (an unresolved placeholder, which must
+# defer the bind to EXECUTE, did). A native build resolves the weak definition
+# to one symbol either way, so it keeps the default.
+if(EMSCRIPTEN)
+  foreach(property CXX_VISIBILITY_PRESET VISIBILITY_INLINES_HIDDEN)
+    get_target_property(value duckdb_cpp_api_loadable ${property})
+    set_target_properties(${LOADABLE_EXTENSION_NAME} PROPERTIES ${property}
+                                                                ${value})
+  endforeach()
+endif()
+
 # ada-url requires C++20.
 target_compile_features(${EXTENSION_NAME} PRIVATE cxx_std_20)
 target_compile_features(${LOADABLE_EXTENSION_NAME} PRIVATE cxx_std_20)

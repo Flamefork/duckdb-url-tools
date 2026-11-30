@@ -11,3 +11,4 @@ bench/results/latest.json
 .Rhistory
 .venv
 .cache/
+node_modules/

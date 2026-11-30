@@ -1,0 +1,9 @@
+{
+  "name": "url-tools-wasm-load-test",
+  "private": true,
+  "description": "Dependencies of load_test.cjs. The engine pin must be built from the DuckDB commit the extension is built against; see docs/UPDATING.md. web-worker stays at 1.2.0: later versions run the worker script in a vm context without `module`, and DuckDB-Wasm's CommonJS worker dies on it while the caller waits forever.",
+  "dependencies": {
+    "@duckdb/duckdb-wasm": "1.33.1-dev124.0",
+    "web-worker": "1.2.0"
+  }
+}

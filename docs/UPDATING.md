@@ -33,27 +33,49 @@ When a new DuckDB stable release comes out:
    `url_tools` at all. A local build of a tagged submodule takes the tag as its
    version (`OVERRIDE_GIT_DESCRIBE` in the `Makefile`); on an untagged DuckDB
    commit the build is versioned by hash and the package does not load it.
-4. Rebuild and run the full gate: `uv run make verify`.
-5. Run the property harness against the fresh build at its default budget —
+4. Pin `@duckdb/duckdb-wasm` in `test/wasm/package.json` to a build of the
+   same DuckDB commit and relock (`npm install` in `test/wasm`). The
+   `wasm-load-test` CI job loads the `wasm_eh` build into that engine, and
+   DuckDB refuses an extension built for another version. The npm version does
+   not name the DuckDB commit, and the `latest` tag can trail by a minor line:
+   pin the newest build whose engine carries the tag's commit. A build carries
+   it when this, run from the repository root, prints a count above zero:
+
+   ```bash
+   commit=$(git -C duckdb rev-parse --short=10 HEAD) &&
+   (cd "$(mktemp -d)" && npm pack @duckdb/duckdb-wasm@<version> && tar -xzf ./*.tgz &&
+     grep -c -a "$commit" package/dist/duckdb-base.wasm)
+   ```
+
+   No published build carries the commit yet — the job stays red until one
+   appears. With emsdk on `PATH` (the version the Wasm job of the pinned
+   extension-ci-tools sets up),
+   `rm -rf build/wasm_eh && uv run make wasm_eh && uv run make wasm_load_test`
+   runs the job locally. The clean build matters: the side module is relinked
+   only when the extension's own archive changes, so a bump that changes only
+   the `duckdb::cxx` wrapper would leave an incremental build testing the old
+   module.
+5. Rebuild and run the full gate: `uv run make verify`.
+6. Run the property harness against the fresh build at its default budget —
    `verify` runs it at 100 examples only:
    `uv run make property_release`.
-6. Run the bench harness once (`uv run --frozen python bench/run_benchmarks.py
+7. Run the bench harness once (`uv run --frozen python bench/run_benchmarks.py
    --sizes 100k --runs 1 --filter host`): its correctness gate is what proves
    the new package and the new binary actually agree.
-7. If the build breaks: the C API v2 or its wrapper changed. A red
+8. If the build breaks: the C API v2 or its wrapper changed. A red
    `NextDuckDB.yml` run usually names the change before the release. To find
    what moved, diff `duckdb/tools/cpp/duckdb_cpp.hpp` and
    `duckdb/src/include/duckdb_extension_v2.h` between the old and new tag, and
    read DuckDB's [release notes](https://github.com/duckdb/duckdb/releases).
-8. After a minor-version bump, re-check the rules in `CLAUDE.md` that lean on
+9. After a minor-version bump, re-check the rules in `CLAUDE.md` that lean on
    DuckDB's behaviour rather than on the API's types (the bind passes, function
    flags, vector verification in the assert legs, the test runner's working
    directory): a minor release can move that code with every gate green. Find
    in the new `duckdb/` the code each rule rests on and confirm its reason still
    holds.
-9. Commit the submodule bumps, the workflow edits and the `pyproject.toml` /
-   `uv.lock` pin together, then push and confirm the distribution pipeline is
-   green.
+10. Commit the submodule bumps, the workflow edits, the `pyproject.toml` /
+    `uv.lock` pin and the `test/wasm` pin and lockfile together, then push and
+    confirm the distribution pipeline is green.
 
 ## Vendored dependencies (third_party/)
 
