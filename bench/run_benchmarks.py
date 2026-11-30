@@ -1,8 +1,10 @@
 import argparse
 import json
 import time
+from collections import deque
 from pathlib import Path
 from statistics import median
+from typing import TypedDict
 
 import duckdb
 
@@ -126,29 +128,45 @@ def run_gate(
     print(f"correctness gate passed ({', '.join(sorted(target_labels))})")
 
 
+# One row of the result file.
+class ResultRow(TypedDict):
+    min_ms: float
+    median_ms: float
+    runs: int
+    row_count: int
+    operation: str
+    target: str
+    size: str
+    threads: int
+
+
+# Why the targets take turns is in bench/README.md. Shifting the order each round puts every target in every
+# position once there are at least as many rounds as targets. Returns each target's timings in milliseconds.
 def run_case(
-    target_label: str, builds: dict[str, Path], expr: str, spec: dict, size: str, threads: int, runs: int
-) -> dict:
-    con = connect(target_label, builds)
-    con.execute(f"SET threads = {threads}")
-    con.execute(
+    targets: dict[str, str], builds: dict[str, Path], spec: dict, size: str, threads: int, runs: int
+) -> dict[str, list[float]]:
+    input_sql = (
         f"CREATE OR REPLACE TEMP TABLE _bench_in AS "
         f"SELECT {spec['column']} FROM read_parquet('{data_path(spec['input'], size)}')"
     )
-    timed_sql = f"CREATE OR REPLACE TEMP TABLE _bench_out AS SELECT {expr} AS r FROM _bench_in"
-    con.execute(timed_sql)  # warmup, not recorded
-    times_ms = []
+    target_runs = []
+    for target_label, expr in targets.items():
+        con = connect(target_label, builds)
+        con.execute(f"SET threads = {threads}")
+        con.execute(input_sql)
+        timed_sql = f"CREATE OR REPLACE TEMP TABLE _bench_out AS SELECT {expr} AS r FROM _bench_in"
+        con.execute(timed_sql)  # warmup, not recorded
+        target_runs.append((target_label, con, timed_sql, []))
+    turns = deque(target_runs)
     for _ in range(runs):
-        start = time.perf_counter()
-        con.execute(timed_sql)
-        times_ms.append((time.perf_counter() - start) * 1000)
-    con.close()
-    return {
-        "min_ms": round(min(times_ms), 3),
-        "median_ms": round(median(times_ms), 3),
-        "runs": runs,
-        "row_count": SIZES[size],
-    }
+        for _, con, timed_sql, times_ms in turns:
+            start = time.perf_counter()
+            con.execute(timed_sql)
+            times_ms.append((time.perf_counter() - start) * 1000)
+        turns.rotate(-1)
+    for _, con, _, _ in target_runs:
+        con.close()
+    return {target_label: times_ms for target_label, _, _, times_ms in target_runs}
 
 
 # A target's timing and its ratio to the tree's build; '-' where either timing is missing.
@@ -158,7 +176,7 @@ def ms_and_ratio(ms: float | None, url_tools_ms: float | None) -> tuple[str, str
     return f"{ms:.1f}", f"{ms / url_tools_ms:.2f}" if url_tools_ms is not None else "-"
 
 
-def print_summary(results: list[dict]) -> None:
+def print_summary(results: list[ResultRow]) -> None:
     by_case: dict[tuple, dict[str, float]] = {}
     for row in results:
         by_case.setdefault((row["operation"], row["size"], row["threads"]), {})[row["target"]] = row["min_ms"]
@@ -242,22 +260,24 @@ def main() -> None:
 
     results = []
     for operation, spec in operations.items():
-        for target_label, expr in plan[operation].items():
-            for size in sizes:
-                for threads in thread_modes:
-                    case = run_case(target_label, builds, expr, spec, size, threads, args.runs)
-                    case.update(
-                        {
-                            "operation": operation,
-                            "target": target_label,
-                            "size": size,
-                            "threads": threads,
-                        }
+        for size in sizes:
+            for threads in thread_modes:
+                timings = run_case(plan[operation], builds, spec, size, threads, args.runs)
+                for target_label, times_ms in timings.items():
+                    row = ResultRow(
+                        min_ms=round(min(times_ms), 3),
+                        median_ms=round(median(times_ms), 3),
+                        runs=args.runs,
+                        row_count=SIZES[size],
+                        operation=operation,
+                        target=target_label,
+                        size=size,
+                        threads=threads,
                     )
-                    results.append(case)
+                    results.append(row)
                     print(
                         f"{operation}/{target_label}/{size}/t{threads}: "
-                        f"min {case['min_ms']} ms, median {case['median_ms']} ms"
+                        f"min {row['min_ms']} ms, median {row['median_ms']} ms"
                     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)

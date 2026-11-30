@@ -37,6 +37,12 @@ uv run --frozen python bench/run_benchmarks.py --filter host --sizes 10k --runs 
 Every case runs once per DuckDB thread count (default `--threads 1,8`) so
 single-thread cost and parallel scaling are visible side by side.
 
+The targets of one case (an operation at one size and thread count) take turns:
+each is prepared and warmed up, then every round times each target once, the
+order shifting by one place from round to round. A stretch of load on the
+machine falls on consecutive timings of different targets rather than on the
+whole phase of one target.
+
 ## Regression workflow
 
 Time on the shared Data Staging stand, not on a workstation: the maintainers'
