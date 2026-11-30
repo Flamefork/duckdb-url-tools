@@ -18,8 +18,26 @@ jobs:
       duckdb_version: v2.0.1
       ci_tools_version: v2.0-cyanoptera
       extension_name: url_tools
-      # All: linux_amd64;linux_arm64;linux_amd64_musl;osx_amd64;osx_arm64;windows_amd64;windows_amd64_mingw;wasm_eh;wasm_mvp;wasm_threads
-      exclude_archs: 'linux_amd64_musl;osx_amd64;windows_amd64;windows_amd64_mingw;wasm_eh;wasm_mvp;wasm_threads'
+      # No opt_in_archs: build the set the Community Extensions pipeline builds by default — every
+      # platform whose entry in config/distribution_matrix.json of the extension-ci-tools named by
+      # ci_tools_version is not `opt_in` — less what exclude_archs names. The opt-in platforms stay out
+      # because the community build skips them too unless a descriptor asks for them. The list itself
+      # lives in that file and changes with it; jsono's copy of it went stale once.
+      #
+      # A platform we would ship but never build here breaks unseen until the community rebuild; jsono
+      # shipped four platform bugs that way. Every push waits for each build in the set, and that is
+      # accepted for the same reason.
+      #
+      # Excluded, and the community descriptor's excluded_platforms repeats this list:
+      # - windows_amd64_mingw: extension-ci-tools builds it with GCC 10 from Rtools42, whose libstdc++
+      #   cannot compile the vendored ada (constexpr url::get_pathname() converts std::string to
+      #   std::string_view, which is not constexpr there).
+      # - wasm_mvp, wasm_eh, wasm_threads: DuckDB links the wasm side module with a separate emcc call
+      #   that takes only the extension's LINKED_LIBS, not target_link_libraries
+      #   (duckdb/extension/extension_build_tools.cmake), so the module would ship without the
+      #   duckdb::cxx wrapper and fail on its first call while CI, which never loads it, stays green.
+      #   Wasm needs the link fixed and a load test first.
+      exclude_archs: 'windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
 
   code-quality-check:
     name: Code Quality Check
