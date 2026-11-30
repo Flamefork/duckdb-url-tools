@@ -68,10 +68,9 @@ without a message. A comparator that is not a strict weak ordering sorts
 differently under different standard libraries and can run off the end of the range; this turns that
 from a platform mystery into a message.
 
-The mode must reach every translation unit, DuckDB included: inline standard library code compiled
-with and without it would mix in one binary. Pass it through `EXT_DEBUG_FLAGS`, which lands in
-`CMAKE_CXX_FLAGS` for the whole build, not through `CXXFLAGS` on an already configured build
-directory.
+Pass the mode through `EXT_DEBUG_FLAGS`, which lands in `CMAKE_CXX_FLAGS` for the whole build, so
+the checks also cover DuckDB's code that the extension runs through, not only url_tools' own
+translation units. Do not pass it through `CXXFLAGS` on an already configured build directory.
 
 The Linux CI jobs build against **libstdc++**, where this macro is a silent no-op. The equivalents
 there are `_GLIBCXX_ASSERTIONS` (bounds only) and `_GLIBCXX_DEBUG` (full, ABI-affecting). Neither is
