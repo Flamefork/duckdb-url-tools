@@ -338,7 +338,7 @@ Contributions and feedback are welcome. Please:
 
 1. Open an issue first to discuss the changes.
 2. Add or update SQLLogic tests in `test/sql/` for new behavior. Cover junk, `NULL`, and empty-string input together with the happy path.
-3. Run `uv run make verify` before you send a pull request. CI also runs `uv run make tidy-check`, which requires a local clang-tidy and compile-database setup.
+3. Run `uv run make verify` before you send a pull request. CI also runs clang-tidy over `src/` through `uv run make tidy-check`; locally it takes clang-tidy from `TIDY_BINARY=<path to clang-tidy>` when it names one, otherwise from `PATH`.
 
 See [GitHub Issues](https://github.com/Flamefork/duckdb-url-tools/issues) for current tasks and feature requests.
 

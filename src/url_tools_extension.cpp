@@ -1022,6 +1022,9 @@ Value VarcharValue(Factory &factory, const char *text) {
 
 } // namespace
 
+// The findings come from DuckDB's C header behind the macro: the C API vtable is a mutable global the load fills, and
+// a C header has only C-style casts. DuckDB suppresses the same on its side of that global.
+// NOLINTNEXTLINE(cppcoreguidelines-pro-type-cstyle-cast,bugprone-multi-level-implicit-pointer-conversion,cppcoreguidelines-avoid-non-const-global-variables)
 DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	auto &factory = context.GetFactory();
 	auto varchar = factory.CreateType(LogicalTypeId::VARCHAR);

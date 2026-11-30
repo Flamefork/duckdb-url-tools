@@ -18,6 +18,24 @@ OVERRIDE_GIT_DESCRIBE ?= $(shell git --git-dir=$(DUCKDB_SRCDIR)/.git tag --point
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
+# The ci-tools tidy-check passes clang-tidy the file and header filter '$(PROJ_DIR)src/.*/', which
+# matches only files in subdirectories of src/: both translation units sit directly in src/, so the CI
+# tidy job checked nothing and stayed green. The same recipe with the filter widened to src/, under the
+# variable name duckdb/extension-ci-tools#393 proposes for it; drop this copy once the ci-tools version
+# CI pins carries that fix. make warns that it overrides the recipe. The runner passes when its filter
+# selects no file, so the recipe also fails unless the runner's own report counts at least one selected
+# file; a report line this pinned runner no longer prints fails the check too.
+# The analysis reads the project's .clang-tidy (the nearest one above each source); the copy in
+# build/tidy serves only the runner's probe call. A local run takes the binary from TIDY_BINARY when it
+# names one, e.g. Homebrew LLVM's, which is not on PATH; otherwise clang-tidy comes from PATH.
+TIDY_SRC_REGEX = $(PROJ_DIR)src/
+tidy-check:
+	mkdir -p ./build/tidy
+	cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_DEBUG_FLAGS) -DDISABLE_UNITY=1 -DCLANG_TIDY=1 -S $(DUCKDB_SRCDIR) -B build/tidy
+	cp duckdb/.clang-tidy build/tidy/.clang-tidy
+	cd build/tidy && python3 ../../duckdb/scripts/run-clang-tidy.py '$(TIDY_SRC_REGEX)' -header-filter '$(TIDY_SRC_REGEX)' -quiet ${TIDY_THREAD_PARAMETER} ${TIDY_BINARY_PARAMETER} ${TIDY_PERFORM_CHECKS} > run-clang-tidy.log 2>&1; status=$$?; cat run-clang-tidy.log; exit $$status
+	grep -Eq '^Running clang-tidy shard [0-9]+/[0-9]+ on [1-9][0-9]* of' build/tidy/run-clang-tidy.log || { echo 'tidy-check: clang-tidy selected no file under $(TIDY_SRC_REGEX)'; exit 1; }
+
 # extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1) but no test target
 # for it, and vector_size_2 below is a build of its own. Both run through the ci-tools RUN_TEST recipe,
 # as test_release does: it calls the runner DuckDB generates next to each unittest binary
