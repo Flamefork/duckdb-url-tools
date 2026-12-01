@@ -17,11 +17,13 @@ require url_tools
 # Each query below is answered first under 'none'; its label then demands the same result under every
 # other mode.
 
-# More than one chunk (STANDARD_VECTOR_SIZE is 2048), so a dictionary or a constant run spans a chunk
-# boundary. Every shape of input sits next to the happy path: repeated keys, empty and valueless
-# values, ports default and not, fragments with and without parameters, relative input, junk,
-# ill-formed percent-escapes, the empty string and NULL. The i-dependent pieces keep rows distinct,
-# so a value read from the wrong row changes the result.
+# More than one chunk lets a dictionary or a constant run span a chunk boundary. After the first
+# chunk, a full 560-row cycle covers every combination of input shapes.
+# Sizing the table by the vector size cuts the number of chunks to verify on small-vector builds.
+# Every shape of input sits next to the happy path: repeated keys, empty and valueless values,
+# ports default and not, fragments with and without parameters, relative input, junk, ill-formed
+# percent-escapes, the empty string and NULL. The i-dependent pieces keep rows distinct, so a value
+# read from the wrong row changes the result.
 statement ok
 CREATE TABLE inputs AS
 SELECT i,
@@ -45,7 +47,17 @@ SELECT i,
        ][i % 16 + 1], '{i}', i::VARCHAR) AS u,
        replace(['a=1|a=2|b={i}', '?x={i}|x=|flag', '', NULL, '=v|k=%E2%9C%93+{i}'][i % 5 + 1], '{i}', i::VARCHAR) AS q,
        ['x', 'a', 'q', 'k', 'missing', '', NULL][i % 7 + 1] AS key
-FROM range(3000) t(i);
+FROM range(current_setting('standard_vector_size')::BIGINT + 560) t(i);
+
+# Mask digits so row-specific values cannot hide a missing input shape.
+query II
+SELECT count(*) > current_setting('standard_vector_size'),
+       count(DISTINCT (regexp_replace(u, '[0-9]+', '#', 'g'),
+                       regexp_replace(q, '[0-9]+', '#', 'g'), key))
+           FILTER (WHERE rowid >= current_setting('standard_vector_size'))
+FROM inputs;
+----
+true	560
 
 # The baseline the labels pin has to say something: on this input every function answers a value on
 # some rows and NULL (or an empty map) on others. If an edit of the table above collapsed a column to
@@ -69,10 +81,9 @@ true
 # The one-argument calls the modes below evaluate over dictionary values read a dictionary themselves
 # inside a CASE branch: the branch's input is sliced to the rows it selects (ExpressionExecutor::Execute
 # for BoundReferenceExpression, duckdb/src/execution/expression_executor/execute_reference.cpp), and the
-# slice of a flat column has no dictionary id. Every call is compared with its flat answer, row by row.
-# The third column only confirms the sliced path was taken at all: whether a chunk is sliced depends on
-# whether one of its rows fails the condition, so how many rows see a dictionary is a matter of the
-# vector size (all of them at 2048, half at 2), not of the extension.
+# slice of a flat column has no dictionary id. Counting the selection separately catches rows lost
+# before comparison. The LEFT JOIN keeps rows with missing flat answers visible. The last check
+# requires a sliced input because the condition can select entire chunks without producing a slice.
 statement ok
 CREATE TEMP MACRO answers(u, q) AS struct_pack(
     scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
@@ -85,22 +96,27 @@ CREATE TEMP MACRO answers(u, q) AS struct_pack(
 statement ok
 CREATE TABLE flat AS SELECT i, answers(u, q) AS answers FROM inputs;
 
+statement ok
+CREATE TEMP MACRO selected_for_case(i) AS i % 3 <> 0;
+
 query III
-SELECT count(*),
-       count(*) FILTER (sliced.branch.answers IS DISTINCT FROM flat.answers),
-       count(*) FILTER (sliced.branch.sliced_input) > 0
+SELECT count(*) > 0
+       AND count(*) = (SELECT count(*) FROM inputs WHERE selected_for_case(i))
+       AND count(*) = count(flat.i),
+       count(flat.i) FILTER (sliced.branch.answers IS DISTINCT FROM flat.answers),
+       count(flat.i) FILTER (sliced.branch.sliced_input) > 0
 FROM (
     SELECT i,
-           CASE WHEN i % 3 <> 0 THEN struct_pack(
+           CASE WHEN selected_for_case(i) THEN struct_pack(
                answers := answers(u, q),
                sliced_input := vector_type(u) = 'DICTIONARY_VECTOR' AND vector_type(q) = 'DICTIONARY_VECTOR'
            ) END AS branch
     FROM inputs
 ) sliced
-JOIN flat USING (i)
-WHERE i % 3 <> 0;
+LEFT JOIN flat USING (i)
+WHERE selected_for_case(i);
 ----
-2000	0	true
+true	0	true
 
 foreach mode none dictionary_expression variant_vector dictionary_operator sequence_operator nested_shuffle
 

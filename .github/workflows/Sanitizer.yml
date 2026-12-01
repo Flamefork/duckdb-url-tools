@@ -141,9 +141,10 @@ jobs:
   # as DuckDB's own CI does): two rows per chunk put a chunk boundary, a growth of the map's list child and
   # a constant or dictionary vector cut short under nearly every test row — paths a default-size chunk of
   # test-sized input never reaches. FORCE_ASSERT keeps DuckDB's vector contracts checked and, on this
-  # DuckDB line, brings ASan and UBSan along; test_vector_size_2 runs with vector verification. Runs on
-  # every event: the suite takes seconds even at this size, and with ccache warm the build recompiles only
-  # the extension.
+  # DuckDB line, brings ASan and UBSan along; test_vector_size_2 runs with vector verification.
+  # parallel_scan.test and vector_representations.test size their inputs by the vector size to limit
+  # the number of chunks they verify on small-vector builds. The job runs on every event and uses
+  # ccache to reuse DuckDB's build objects.
   vector-size-2:
     name: Vector size 2 (linux_amd64)
     runs-on: ubuntu-latest
