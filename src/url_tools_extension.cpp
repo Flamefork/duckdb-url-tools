@@ -860,7 +860,7 @@ bool AppendIriDecoded(std::string &out, std::string_view text, IriComponent comp
 			if (count == length) {
 				auto sequence = ReadUtf8Sequence(std::string_view(bytes, count), 0);
 				if (sequence.length != 0 && IsIriCharacter(sequence.code_point, component == IriComponent::QUERY)) {
-					replace(pos, 3 * sequence.length, {bytes, sequence.length});
+					replace(pos, 3 * sequence.length, std::string_view(bytes, sequence.length));
 					pos += 3 * sequence.length;
 					continue;
 				}
