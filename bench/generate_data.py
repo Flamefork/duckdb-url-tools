@@ -1,14 +1,19 @@
 import argparse
 import csv
 import random
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import urlencode
 
 import duckdb
 
 from config import BENCH_SEED
 from config import DATA_DIR
+from config import DatasetName
 from config import DEFAULT_SIZES
+from config import GATE_QUERY_STRINGS
+from config import GATE_URLS
 from config import SIZES
 
 HOSTS = [
@@ -20,6 +25,9 @@ HOSTS = [
     "cdn.assets.net",
     "m.store.example",
     "landing.example.dev",
+    # Internationalized domains as logs carry them, in xn-- labels: the decode axis turns them into Unicode.
+    "xn--e1afmkfd.xn--p1ai",
+    "shop.xn--mller-kva.de",
 ]
 SCHEMES = ["https", "https", "https", "http"]
 PATH_SEGMENTS = [
@@ -35,6 +43,10 @@ PATH_SEGMENTS = [
     "docs",
     "api",
     "v2",
+    # Escaped segments as browsers send them: UTF-8 text, a space, a '/' inside a segment.
+    "caf%C3%A9",
+    "%D0%BA%D0%B0%D1%82%D0%B0%D0%BB%D0%BE%D0%B3",
+    "a%20b%2Fc",
 ]
 PARAM_KEYS = [
     "utm_medium",
@@ -139,26 +151,34 @@ def write_parquet(values: list[str], column: str, path: Path) -> None:
     csv_path.unlink()
 
 
-def data_path(dataset: str, size: str) -> Path:
+class DatasetSpec(TypedDict):
+    column: str
+    generate: Callable[[random.Random], str]
+    gate_rows: list[str]
+
+
+DATASETS: dict[DatasetName, DatasetSpec] = {
+    "urls": {"column": "url", "generate": make_url, "gate_rows": GATE_URLS},
+    "query_strings": {"column": "qs", "generate": make_query_string, "gate_rows": GATE_QUERY_STRINGS},
+}
+
+
+def data_path(dataset: DatasetName, size: str) -> Path:
     return DATA_DIR / f"{dataset}_{size}.parquet"
 
 
-def generate_dataset(dataset: str, size: str) -> Path:
+def generate_dataset(dataset: DatasetName, size: str) -> Path:
     # Seed per (dataset, size) so each file's content is stable regardless of
     # which other files are generated in the same invocation.
     rnd = random.Random(f"{BENCH_SEED}:{dataset}:{size}")
-    row_count = SIZES[size]
     path = data_path(dataset, size)
-    if dataset == "urls":
-        write_parquet([make_url(rnd) for _ in range(row_count)], "url", path)
-    elif dataset == "query_strings":
-        write_parquet([make_query_string(rnd) for _ in range(row_count)], "qs", path)
-    else:
-        raise ValueError(f"unknown dataset: {dataset}")
+    spec = DATASETS[dataset]
+    generate = spec["generate"]
+    write_parquet([generate(rnd) for _ in range(SIZES[size])], spec["column"], path)
     return path
 
 
-def ensure_data(datasets: set[str], sizes: list[str], force: bool = False) -> None:
+def ensure_data(datasets: set[DatasetName], sizes: list[str], force: bool = False) -> None:
     for dataset in sorted(datasets):
         for size in sizes:
             path = data_path(dataset, size)
@@ -172,7 +192,7 @@ def main() -> None:
     parser.add_argument("--sizes", default=",".join(DEFAULT_SIZES))
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    ensure_data({"urls", "query_strings"}, args.sizes.split(","), force=args.force)
+    ensure_data(set(DATASETS), args.sizes.split(","), force=args.force)
 
 
 if __name__ == "__main__":

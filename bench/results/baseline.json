@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "environment": {
-    "timestamp": "2026-11-30T15:27:35+00:00",
+    "timestamp": "2026-12-01T16:27:44+00:00",
     "platform": "Linux-6.8.0-100-generic-x86_64-with-glibc2.28",
     "machine": "x86_64",
     "python": "3.14.10",
     "duckdb": "2.0.1",
     "cpu_count": 12,
-    "git_commit": "88d0e64cd4956efedb98be838747d50456e3e820",
+    "git_commit": "a39692f24748fb8696007644013dee8f12faba68",
     "git_dirty": false,
     "stand": "data.staging.node.rickai.net"
   },
   "results": [
     {
-      "min_ms": 32.98,
-      "median_ms": 33.128,
+      "min_ms": 38.548,
+      "median_ms": 38.877,
       "runs": 5,
       "row_count": 100000,
       "operation": "host",
@@ -23,8 +23,28 @@
       "threads": 1
     },
     {
-      "min_ms": 319.033,
-      "median_ms": 320.108,
+      "min_ms": 48.052,
+      "median_ms": 48.254,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "host",
+      "target": "netquack",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 66.596,
+      "median_ms": 67.083,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "host",
+      "target": "native",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 379.088,
+      "median_ms": 382.404,
       "runs": 5,
       "row_count": 1000000,
       "operation": "host",
@@ -33,18 +53,8 @@
       "threads": 1
     },
     {
-      "min_ms": 46.796,
-      "median_ms": 47.569,
-      "runs": 5,
-      "row_count": 100000,
-      "operation": "host",
-      "target": "netquack",
-      "size": "100k",
-      "threads": 1
-    },
-    {
-      "min_ms": 451.852,
-      "median_ms": 458.662,
+      "min_ms": 471.87,
+      "median_ms": 478.581,
       "runs": 5,
       "row_count": 1000000,
       "operation": "host",
@@ -53,18 +63,8 @@
       "threads": 1
     },
     {
-      "min_ms": 62.691,
-      "median_ms": 63.218,
-      "runs": 5,
-      "row_count": 100000,
-      "operation": "host",
-      "target": "native",
-      "size": "100k",
-      "threads": 1
-    },
-    {
-      "min_ms": 619.081,
-      "median_ms": 627.402,
+      "min_ms": 664.24,
+      "median_ms": 669.999,
       "runs": 5,
       "row_count": 1000000,
       "operation": "host",
@@ -73,8 +73,8 @@
       "threads": 1
     },
     {
-      "min_ms": 34.636,
-      "median_ms": 34.822,
+      "min_ms": 40.844,
+      "median_ms": 40.913,
       "runs": 5,
       "row_count": 100000,
       "operation": "domain",
@@ -83,18 +83,8 @@
       "threads": 1
     },
     {
-      "min_ms": 343.127,
-      "median_ms": 349.286,
-      "runs": 5,
-      "row_count": 1000000,
-      "operation": "domain",
-      "target": "url_tools",
-      "size": "1m",
-      "threads": 1
-    },
-    {
-      "min_ms": 56.588,
-      "median_ms": 57.177,
+      "min_ms": 58.773,
+      "median_ms": 59.199,
       "runs": 5,
       "row_count": 100000,
       "operation": "domain",
@@ -103,8 +93,18 @@
       "threads": 1
     },
     {
-      "min_ms": 560.418,
-      "median_ms": 564.841,
+      "min_ms": 405.446,
+      "median_ms": 408.156,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "domain",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 587.443,
+      "median_ms": 591.74,
       "runs": 5,
       "row_count": 1000000,
       "operation": "domain",
@@ -113,8 +113,8 @@
       "threads": 1
     },
     {
-      "min_ms": 32.648,
-      "median_ms": 32.69,
+      "min_ms": 39.484,
+      "median_ms": 39.731,
       "runs": 5,
       "row_count": 100000,
       "operation": "path",
@@ -123,18 +123,8 @@
       "threads": 1
     },
     {
-      "min_ms": 325.712,
-      "median_ms": 331.043,
-      "runs": 5,
-      "row_count": 1000000,
-      "operation": "path",
-      "target": "url_tools",
-      "size": "1m",
-      "threads": 1
-    },
-    {
-      "min_ms": 44.486,
-      "median_ms": 44.775,
+      "min_ms": 47.538,
+      "median_ms": 47.917,
       "runs": 5,
       "row_count": 100000,
       "operation": "path",
@@ -143,18 +133,8 @@
       "threads": 1
     },
     {
-      "min_ms": 449.723,
-      "median_ms": 450.877,
-      "runs": 5,
-      "row_count": 1000000,
-      "operation": "path",
-      "target": "netquack",
-      "size": "1m",
-      "threads": 1
-    },
-    {
-      "min_ms": 57.199,
-      "median_ms": 57.567,
+      "min_ms": 67.753,
+      "median_ms": 67.922,
       "runs": 5,
       "row_count": 100000,
       "operation": "path",
@@ -163,8 +143,28 @@
       "threads": 1
     },
     {
-      "min_ms": 571.241,
-      "median_ms": 631.322,
+      "min_ms": 392.062,
+      "median_ms": 396.918,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "path",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 476.426,
+      "median_ms": 478.024,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "path",
+      "target": "netquack",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 677.033,
+      "median_ms": 682.425,
       "runs": 5,
       "row_count": 1000000,
       "operation": "path",
@@ -173,8 +173,8 @@
       "threads": 1
     },
     {
-      "min_ms": 75.498,
-      "median_ms": 75.667,
+      "min_ms": 70.693,
+      "median_ms": 71.201,
       "runs": 5,
       "row_count": 100000,
       "operation": "query_param",
@@ -183,8 +183,28 @@
       "threads": 1
     },
     {
-      "min_ms": 742.587,
-      "median_ms": 748.664,
+      "min_ms": 67.685,
+      "median_ms": 67.825,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query_param",
+      "target": "netquack",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 36.543,
+      "median_ms": 37.235,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query_param",
+      "target": "native",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 710.393,
+      "median_ms": 713.206,
       "runs": 5,
       "row_count": 1000000,
       "operation": "query_param",
@@ -193,18 +213,8 @@
       "threads": 1
     },
     {
-      "min_ms": 65.942,
-      "median_ms": 66.638,
-      "runs": 5,
-      "row_count": 100000,
-      "operation": "query_param",
-      "target": "netquack",
-      "size": "100k",
-      "threads": 1
-    },
-    {
-      "min_ms": 649.28,
-      "median_ms": 666.921,
+      "min_ms": 678.812,
+      "median_ms": 680.204,
       "runs": 5,
       "row_count": 1000000,
       "operation": "query_param",
@@ -213,18 +223,8 @@
       "threads": 1
     },
     {
-      "min_ms": 33.675,
-      "median_ms": 33.861,
-      "runs": 5,
-      "row_count": 100000,
-      "operation": "query_param",
-      "target": "native",
-      "size": "100k",
-      "threads": 1
-    },
-    {
-      "min_ms": 330.292,
-      "median_ms": 334.065,
+      "min_ms": 364.525,
+      "median_ms": 365.557,
       "runs": 5,
       "row_count": 1000000,
       "operation": "query_param",
@@ -233,8 +233,8 @@
       "threads": 1
     },
     {
-      "min_ms": 101.388,
-      "median_ms": 101.77,
+      "min_ms": 101.637,
+      "median_ms": 103.402,
       "runs": 5,
       "row_count": 100000,
       "operation": "query_params_all",
@@ -243,8 +243,28 @@
       "threads": 1
     },
     {
-      "min_ms": 1029.074,
-      "median_ms": 1041.546,
+      "min_ms": 642.538,
+      "median_ms": 649.689,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query_params_all",
+      "target": "netquack",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 263.843,
+      "median_ms": 270.167,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query_params_all",
+      "target": "native",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 1000.062,
+      "median_ms": 1024.06,
       "runs": 5,
       "row_count": 1000000,
       "operation": "query_params_all",
@@ -253,18 +273,8 @@
       "threads": 1
     },
     {
-      "min_ms": 605.799,
-      "median_ms": 626.778,
-      "runs": 5,
-      "row_count": 100000,
-      "operation": "query_params_all",
-      "target": "netquack",
-      "size": "100k",
-      "threads": 1
-    },
-    {
-      "min_ms": 6469.85,
-      "median_ms": 6612.875,
+      "min_ms": 6621.186,
+      "median_ms": 6622.671,
       "runs": 5,
       "row_count": 1000000,
       "operation": "query_params_all",
@@ -273,18 +283,8 @@
       "threads": 1
     },
     {
-      "min_ms": 262.775,
-      "median_ms": 265.698,
-      "runs": 5,
-      "row_count": 100000,
-      "operation": "query_params_all",
-      "target": "native",
-      "size": "100k",
-      "threads": 1
-    },
-    {
-      "min_ms": 2666.405,
-      "median_ms": 2678.078,
+      "min_ms": 2668.847,
+      "median_ms": 2760.141,
       "runs": 5,
       "row_count": 1000000,
       "operation": "query_params_all",
@@ -293,8 +293,8 @@
       "threads": 1
     },
     {
-      "min_ms": 48.549,
-      "median_ms": 48.703,
+      "min_ms": 57.354,
+      "median_ms": 58.952,
       "runs": 5,
       "row_count": 100000,
       "operation": "components",
@@ -303,8 +303,8 @@
       "threads": 1
     },
     {
-      "min_ms": 512.405,
-      "median_ms": 519.878,
+      "min_ms": 606.521,
+      "median_ms": 624.932,
       "runs": 5,
       "row_count": 1000000,
       "operation": "components",
@@ -313,8 +313,248 @@
       "threads": 1
     },
     {
-      "min_ms": 102.865,
-      "median_ms": 103.555,
+      "min_ms": 40.186,
+      "median_ms": 41.321,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 405.748,
+      "median_ms": 411.402,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "query",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 35.177,
+      "median_ms": 35.599,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "fragment",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 349.727,
+      "median_ms": 351.406,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "fragment",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 40.129,
+      "median_ms": 40.312,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "normalize",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 430.483,
+      "median_ms": 438.254,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "normalize",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 38.069,
+      "median_ms": 38.483,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "origin",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 370.676,
+      "median_ms": 374.179,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "origin",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 65.47,
+      "median_ms": 65.932,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "host_iri",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 651.077,
+      "median_ms": 654.163,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "host_iri",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 63.225,
+      "median_ms": 63.557,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "host_full",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 629.359,
+      "median_ms": 631.314,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "host_full",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 48.014,
+      "median_ms": 48.224,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query_iri",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 484.253,
+      "median_ms": 496.65,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "query_iri",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 44.728,
+      "median_ms": 44.911,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "query_full",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 449.461,
+      "median_ms": 458.913,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "query_full",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 99.432,
+      "median_ms": 99.817,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "components_iri",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 1004.097,
+      "median_ms": 1015.6,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "components_iri",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 91.893,
+      "median_ms": 92.314,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "components_full",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 940.333,
+      "median_ms": 960.784,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "components_full",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 87.073,
+      "median_ms": 87.786,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "normalize_iri",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 884.424,
+      "median_ms": 900.793,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "normalize_iri",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 80.272,
+      "median_ms": 80.784,
+      "runs": 5,
+      "row_count": 100000,
+      "operation": "normalize_full",
+      "target": "url_tools",
+      "size": "100k",
+      "threads": 1
+    },
+    {
+      "min_ms": 817.191,
+      "median_ms": 838.878,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "normalize_full",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 99.886,
+      "median_ms": 101.555,
       "runs": 5,
       "row_count": 100000,
       "operation": "utm_loose",
@@ -323,18 +563,8 @@
       "threads": 1
     },
     {
-      "min_ms": 1033.349,
-      "median_ms": 1055.655,
-      "runs": 5,
-      "row_count": 1000000,
-      "operation": "utm_loose",
-      "target": "url_tools",
-      "size": "1m",
-      "threads": 1
-    },
-    {
-      "min_ms": 574.917,
-      "median_ms": 583.511,
+      "min_ms": 607.199,
+      "median_ms": 613.976,
       "runs": 5,
       "row_count": 100000,
       "operation": "utm_loose",
@@ -343,8 +573,18 @@
       "threads": 1
     },
     {
-      "min_ms": 5781.461,
-      "median_ms": 5811.626,
+      "min_ms": 1008.499,
+      "median_ms": 1031.446,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "utm_loose",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 6181.435,
+      "median_ms": 6206.263,
       "runs": 5,
       "row_count": 1000000,
       "operation": "utm_loose",
@@ -353,8 +593,8 @@
       "threads": 1
     },
     {
-      "min_ms": 90.346,
-      "median_ms": 90.747,
+      "min_ms": 78.765,
+      "median_ms": 80.247,
       "runs": 5,
       "row_count": 100000,
       "operation": "params_from_string",
@@ -363,18 +603,8 @@
       "threads": 1
     },
     {
-      "min_ms": 909.8,
-      "median_ms": 929.38,
-      "runs": 5,
-      "row_count": 1000000,
-      "operation": "params_from_string",
-      "target": "url_tools",
-      "size": "1m",
-      "threads": 1
-    },
-    {
-      "min_ms": 265.587,
-      "median_ms": 269.485,
+      "min_ms": 265.017,
+      "median_ms": 271.376,
       "runs": 5,
       "row_count": 100000,
       "operation": "params_from_string",
@@ -383,8 +613,18 @@
       "threads": 1
     },
     {
-      "min_ms": 2688.645,
-      "median_ms": 2697.486,
+      "min_ms": 804.732,
+      "median_ms": 819.326,
+      "runs": 5,
+      "row_count": 1000000,
+      "operation": "params_from_string",
+      "target": "url_tools",
+      "size": "1m",
+      "threads": 1
+    },
+    {
+      "min_ms": 2677.735,
+      "median_ms": 2703.556,
       "runs": 5,
       "row_count": 1000000,
       "operation": "params_from_string",
@@ -396,74 +636,74 @@
   "stand_load": {
     "host": "data.staging.node.rickai.net",
     "before": {
-      "at": "2026-11-30T15:24:29+00:00",
+      "at": "2026-12-01T16:23:40+00:00",
       "loadavg_1_5_15": [
-        1.43,
-        2.36,
-        2.6
+        1.58,
+        1.25,
+        1.23
+      ],
+      "mem_available_gib": 57.4,
+      "top_containers": [
+        {
+          "name": "data-reporter-4",
+          "cpu_percent": 174.93,
+          "mem_usage": "177.2MiB / 62.71GiB"
+        },
+        {
+          "name": "novo-pipeline-reporter-3",
+          "cpu_percent": 1.91,
+          "mem_usage": "180.3MiB / 62.71GiB"
+        },
+        {
+          "name": "novo-pipeline-reporter-1",
+          "cpu_percent": 1.55,
+          "mem_usage": "181.9MiB / 62.71GiB"
+        },
+        {
+          "name": "novo-pipeline-app-1",
+          "cpu_percent": 0.64,
+          "mem_usage": "382.5MiB / 62.71GiB"
+        },
+        {
+          "name": "data-app-1",
+          "cpu_percent": 0.62,
+          "mem_usage": "533.7MiB / 62.71GiB"
+        }
+      ]
+    },
+    "after": {
+      "at": "2026-12-01T16:27:51+00:00",
+      "loadavg_1_5_15": [
+        2.26,
+        1.77,
+        1.45
       ],
       "mem_available_gib": 57.3,
       "top_containers": [
         {
           "name": "data-reporter-3",
-          "cpu_percent": 74.09,
-          "mem_usage": "201.3MiB / 62.71GiB"
+          "cpu_percent": 182.39,
+          "mem_usage": "201MiB / 62.71GiB"
         },
         {
           "name": "data-clickhouse-1",
-          "cpu_percent": 8.78,
-          "mem_usage": "998.5MiB / 62.71GiB"
-        },
-        {
-          "name": "novo-pipeline-reporter-2",
-          "cpu_percent": 2.37,
-          "mem_usage": "180.7MiB / 62.71GiB"
-        },
-        {
-          "name": "novo-pipeline-reporter-1",
-          "cpu_percent": 2.36,
-          "mem_usage": "180.7MiB / 62.71GiB"
+          "cpu_percent": 47.82,
+          "mem_usage": "1.274GiB / 62.71GiB"
         },
         {
           "name": "data-events-server-1",
-          "cpu_percent": 2.36,
+          "cpu_percent": 2.7,
           "mem_usage": "13.03MiB / 62.71GiB"
-        }
-      ]
-    },
-    "after": {
-      "at": "2026-11-30T15:27:43+00:00",
-      "loadavg_1_5_15": [
-        2.07,
-        2.19,
-        2.48
-      ],
-      "mem_available_gib": 57.2,
-      "top_containers": [
-        {
-          "name": "data-reporter-3",
-          "cpu_percent": 219.23,
-          "mem_usage": "161.2MiB / 62.71GiB"
         },
         {
-          "name": "data-clickhouse-1",
-          "cpu_percent": 8.49,
-          "mem_usage": "1.008GiB / 62.71GiB"
+          "name": "data-marimo-1",
+          "cpu_percent": 2.56,
+          "mem_usage": "51.4MiB / 62.71GiB"
         },
         {
-          "name": "data-events-server-1",
-          "cpu_percent": 2.62,
-          "mem_usage": "13.04MiB / 62.71GiB"
-        },
-        {
-          "name": "novo-pipeline-reporter-3",
-          "cpu_percent": 2.34,
-          "mem_usage": "180.7MiB / 62.71GiB"
-        },
-        {
-          "name": "novo-pipeline-reporter-4",
-          "cpu_percent": 1.49,
-          "mem_usage": "180.7MiB / 62.71GiB"
+          "name": "novo-pipeline-app-1",
+          "cpu_percent": 0.59,
+          "mem_usage": "383.5MiB / 62.71GiB"
         }
       ]
     }

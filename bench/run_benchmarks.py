@@ -11,9 +11,6 @@ import duckdb
 from config import DEFAULT_RUNS
 from config import DEFAULT_SIZES
 from config import DEFAULT_THREADS
-from config import GATE_QUERY_STRINGS
-from config import GATE_URLS
-from config import LOOSE_ONLY_GATE_URLS
 from config import OPERATIONS
 from config import OperationSpec
 from config import RESULTS_DIR
@@ -22,28 +19,30 @@ from config import SIZES
 from config import TARGETS
 from config import URL_TOOLS_EXTENSION_PATH
 from environment import collect_environment
+from generate_data import DATASETS
 from generate_data import data_path
 from generate_data import ensure_data
 
 
 def bootstrap_extensions(target_labels: set[str]) -> None:
-    # One INSTALL pass up front: the per-case connections then only LOAD, which
-    # is offline and cheap. netquack comes from the community repository, so the
-    # very first run needs network access.
-    for label in sorted(target_labels):
-        con = duckdb.connect()
-        for extension in TARGETS[label]["extensions"]:
+    extension_targets = {
+        extension: label for label in sorted(target_labels) for extension in TARGETS[label]["extensions"]
+    }
+    if not extension_targets:
+        return
+
+    # Install dependencies up front so the per-case connections can load them offline.
+    with duckdb.connect() as con:
+        for extension, label in extension_targets.items():
             try:
-                if extension == "netquack":
-                    con.execute("INSTALL netquack FROM community")
-                else:
-                    con.execute(f"INSTALL {extension}")
+                con.execute(f"INSTALL {extension} FROM community")
             except duckdb.Error as error:
+                hint = ""
+                if label == "netquack" and extension == "netquack":
+                    hint = " (first netquack install needs network; use --skip-netquack to bench without it)"
                 raise RuntimeError(
-                    f"failed to install extension {extension!r} for target {label!r} "
-                    f"(first netquack install needs network; use --skip-netquack to bench without it): {error}"
+                    f"failed to install extension {extension!r} for target {label!r}{hint}: {error}"
                 ) from error
-        con.close()
 
 
 # The tree's own build keeps the label `url_tools`, so its rows stay comparable with every stored
@@ -111,15 +110,6 @@ def operation_sql(expr: str) -> str:
     return f"SELECT {expr} AS r FROM _bench_in"
 
 
-def normalize_gate_value(value: object, result_type: str) -> object:
-    # JSON values arrive as text while MAP values arrive as dicts.
-    if result_type == "JSON" and isinstance(value, str):
-        return json.loads(value)
-    if isinstance(value, dict):
-        return {str(key): str(item) for key, item in value.items()}
-    return value
-
-
 def gate_rows_sql(column: str, values: list[str]) -> str:
     rows = ", ".join("('" + value.replace("'", "''") + "')" for value in values)
     return f"CREATE OR REPLACE TEMP TABLE _bench_in AS SELECT * FROM (VALUES {rows}) v({column})"
@@ -139,16 +129,14 @@ def run_gate(
         targets = plan[operation]
         if len(targets) < 2:
             continue
-        gate_values = GATE_URLS if spec["input"] == "urls" else GATE_QUERY_STRINGS
-        if operation == "utm_loose":
-            gate_values = gate_values + LOOSE_ONLY_GATE_URLS
+        dataset = DATASETS[spec["input"]]
+        gate_values = dataset["gate_rows"] + spec.get("extra_gate_urls", [])
+        gate_sql = gate_rows_sql(dataset["column"], gate_values)
         outputs = {}
         for label, expr in targets.items():
             con = connect(label, builds)
-            con.execute(gate_rows_sql(spec["column"], gate_values))
-            result = con.execute(operation_sql(expr))
-            result_type = str(result.description[0][1])
-            outputs[label] = [normalize_gate_value(value, result_type) for (value,) in result.fetchall()]
+            con.execute(gate_sql)
+            outputs[label] = con.execute(operation_sql(expr)).fetchall()
             con.close()
         reference_label = next(iter(outputs))
         for label, values in outputs.items():
@@ -177,10 +165,10 @@ class ResultRow(TypedDict):
 def run_case(
     targets: dict[str, str], builds: dict[str, Path], spec: OperationSpec, size: str, threads: int, runs: int
 ) -> dict[str, list[float]]:
-    input_sql = (
-        f"CREATE OR REPLACE TEMP TABLE _bench_in AS "
-        f"SELECT {spec['column']} FROM read_parquet('{data_path(spec['input'], size)}')"
-    )
+    dataset = spec["input"]
+    column = DATASETS[dataset]["column"]
+    path = data_path(dataset, size)
+    input_sql = f"CREATE OR REPLACE TEMP TABLE _bench_in AS SELECT {column} FROM read_parquet('{path}')"
     target_runs = []
     for target_label, expr in targets.items():
         con = connect(target_label, builds)

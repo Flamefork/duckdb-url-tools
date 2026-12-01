@@ -27,7 +27,7 @@ DEFAULT_SIZES = ["100k", "1m"]
 # Targets are separate connections: each loads only what its stack needs, so one
 # target's extensions cannot help or hinder another's plan.
 TARGETS = {
-    "url_tools": {"extensions": ["json"], "load_url_tools": True},
+    "url_tools": {"extensions": [], "load_url_tools": True},
     "netquack": {"extensions": ["netquack"], "load_url_tools": False},
     "native": {"extensions": [], "load_url_tools": False},
 }
@@ -75,108 +75,18 @@ def loose_entries(source: str) -> str:
     )
 
 
+DatasetName = Literal["urls", "query_strings"]
+
+
 class OperationSpec(TypedDict):
-    input: Literal["urls", "query_strings"]
-    column: str
+    input: DatasetName
     targets: dict[str, str]
     # The same operation on a build whose query_params signature predates the input parameter.
     url_tools_before: NotRequired[str]
+    # Gate rows for this operation beyond the shared ones: inputs that reach its own branch, on which the other
+    # stacks would disagree with url_tools about a documented contract difference rather than about the task.
+    extra_gate_urls: NotRequired[list[str]]
 
-
-# One entry per operation; `targets` maps target label to the timed expression
-# over the `_bench_in` temp table (column named by `column`). Only targets with a
-# comparable practical form are present — the absence of a target IS the
-# statement that the stack has no comparable spelling of the task.
-#
-# Contract differences that stay in (documented, gate rows avoid them):
-# - `native` extracts raw (undecoded) values; url_tools decodes per WHATWG and
-#   netquack's url_decode matches it on %XX and '+'.
-# - url_tools returns no empty strings at all: junk input, a component the URL
-#   does not carry and a parameter with no value are alike NULL (a parameter map
-#   for junk is empty rather than NULL). netquack/native yield '' throughout.
-# - The map operations time the 'last' mode: MAP(VARCHAR, VARCHAR) is the shape
-#   the netquack/native emulations produce, so the comparison stays a comparison.
-OPERATIONS: dict[str, OperationSpec] = {
-    "host": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "url_host(url)",
-            "netquack": "extract_host(url)",
-            "native": "regexp_extract(url, '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:]+)', 1)",
-        },
-    },
-    # Both sides consult a Public Suffix List, which is the only way to answer this at all — stock SQL
-    # has no comparable spelling, and its absence here is that statement.
-    "domain": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "url_domain(url)",
-            "netquack": "extract_domain(url)",
-        },
-    },
-    "path": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "url_path(url)",
-            "netquack": "extract_path(url)",
-            "native": "regexp_extract(url, '^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*([^?#]*)', 1)",
-        },
-    },
-    "query_param": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "query_param(url, 'utm_source')",
-            "netquack": "url_decode(regexp_extract(extract_query_string(url), '(?:^|&)utm_source=([^&]*)', 1))",
-            "native": "regexp_extract(url, '[?&]utm_source=([^&#]*)', 1)",
-        },
-    },
-    "query_params_all": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "query_params(url, 'last')",
-            "netquack": "(SELECT map(list(key), list(value)) FROM extract_query_parameters(_bench_in.url))",
-            "native": (
-                "map_from_entries([(split_part(p, '=', 1), split_part(p, '=', 2)) "
-                "for p in str_split(nullif(regexp_extract(url, '\\?([^#]*)', 1), ''), '&')])"
-            ),
-        },
-    },
-    # The other functions with the decode axis, at its default: each reads its own text, so each is a path of
-    # its own to time against the commit before a change to it.
-    **{
-        name: OperationSpec(input="urls", column="url", targets={"url_tools": f"url_{name}(url)"})
-        for name in ("components", "query", "fragment", "normalize", "origin")
-    },
-    # Before the input axis (commit d2aac05 and earlier) the loose reading was query_params_loose, which also
-    # read a URL with an opaque path as a URL. The timed corpus carries two such texts, 'javascript:void(0)'
-    # and 'mailto:', with neither '?' nor '=', so both rules answer {} for them and both spellings do one work.
-    "utm_loose": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "query_params(url, 'last', 'loose')",
-            "native": f"map_concat({loose_entries(LOOSE_FRAGMENT_QUERY)}, {loose_entries(LOOSE_QUERY)})",
-        },
-        "url_tools_before": "query_params_loose(url, 'last')",
-    },
-    "params_from_string": {
-        "input": "query_strings",
-        "column": "qs",
-        "url_tools_before": "query_params_from_string(qs, '&', 'last')",
-        "targets": {
-            "url_tools": "query_params(qs, 'last', 'query')",
-            "native": (
-                "map_from_entries([(split_part(p, '=', 1), split_part(p, '=', 2)) "
-                "for p in str_split(nullif(qs, ''), '&')])"
-            ),
-        },
-    },
-}
 
 # Curated rows where every target's contract overlaps exactly (absolute http(s),
 # non-empty path, utm_source present in the QUERY, no percent-encoding, no
@@ -212,7 +122,116 @@ LOOSE_ONLY_GATE_URLS = [
     "utm_source=direct&promo=raw",
 ]
 
+# The rows that reach the decode branches: hosts of xn-- labels that ToUnicode turns into Unicode, and percent-escapes
+# of ASCII, of a '/' and of UTF-8 text in the path and the query. On the shared rows every mode spells the same text.
+DECODE_GATE_URLS = [
+    "https://xn--e1afmkfd.xn--p1ai/caf%C3%A9/a%20b%2Fc?utm_source=email&q=%D0%BF",
+    "http://shop.xn--mller-kva.de:8080/%D0%BA%D0%B0%D1%82%D0%B0%D0%BB%D0%BE%D0%B3/%7eitem?utm_source=a+b%26c#%D1%8F",
+]
+
 GATE_QUERY_STRINGS = [
     "utm_source=news&q=duck",
     "utm_source=email&id=42",
 ]
+
+
+# One entry per operation; `targets` maps target label to the timed expression
+# over the `_bench_in` temp table (with the input dataset's column). Only targets with a
+# comparable practical form are present — the absence of a target IS the
+# statement that the stack has no comparable spelling of the task.
+#
+# Contract differences that stay in (documented, gate rows avoid them):
+# - `native` extracts raw (undecoded) values; url_tools decodes per WHATWG and
+#   netquack's url_decode matches it on %XX and '+'.
+# - url_tools returns no empty strings at all: junk input, a component the URL
+#   does not carry and a parameter with no value are alike NULL (a parameter map
+#   for junk is empty rather than NULL). netquack/native yield '' throughout.
+# - The map operations time the 'last' mode: MAP(VARCHAR, VARCHAR) is the shape
+#   the netquack/native emulations produce, so the comparison stays a comparison.
+OPERATIONS: dict[str, OperationSpec] = {
+    "host": {
+        "input": "urls",
+        "targets": {
+            "url_tools": "url_host(url)",
+            "netquack": "extract_host(url)",
+            "native": "regexp_extract(url, '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@]*@)?([^/?#:]+)', 1)",
+        },
+    },
+    # Both sides consult a Public Suffix List, which is the only way to answer this at all — stock SQL
+    # has no comparable spelling, and its absence here is that statement.
+    "domain": {
+        "input": "urls",
+        "targets": {
+            "url_tools": "url_domain(url)",
+            "netquack": "extract_domain(url)",
+        },
+    },
+    "path": {
+        "input": "urls",
+        "targets": {
+            "url_tools": "url_path(url)",
+            "netquack": "extract_path(url)",
+            "native": "regexp_extract(url, '^[a-zA-Z][a-zA-Z0-9+.-]*://[^/?#]*([^?#]*)', 1)",
+        },
+    },
+    "query_param": {
+        "input": "urls",
+        "targets": {
+            "url_tools": "query_param(url, 'utm_source')",
+            "netquack": "url_decode(regexp_extract(extract_query_string(url), '(?:^|&)utm_source=([^&]*)', 1))",
+            "native": "regexp_extract(url, '[?&]utm_source=([^&#]*)', 1)",
+        },
+    },
+    "query_params_all": {
+        "input": "urls",
+        "targets": {
+            "url_tools": "query_params(url, 'last')",
+            "netquack": "(SELECT map(list(key), list(value)) FROM extract_query_parameters(_bench_in.url))",
+            "native": (
+                "map_from_entries([(split_part(p, '=', 1), split_part(p, '=', 2)) "
+                "for p in str_split(nullif(regexp_extract(url, '\\?([^#]*)', 1), ''), '&')])"
+            ),
+        },
+    },
+    # The other functions with the decode axis, at its default: each reads its own text, so each is a path of
+    # its own to time against the commit before a change to it.
+    **{
+        name: OperationSpec(input="urls", targets={"url_tools": f"url_{name}(url)"})
+        for name in ("components", "query", "fragment", "normalize", "origin")
+    },
+    # The decode axis off its default, one function per decoding path: the host text (which url_domain and url_origin
+    # read too), the component text (path, query and fragment alike; the query is the component the corpus escapes
+    # most), the whole serialization, and all fields at once.
+    **{
+        f"{name}_{decode}": OperationSpec(
+            input="urls",
+            targets={"url_tools": f"url_{name}(url, decode := '{decode}')"},
+            extra_gate_urls=DECODE_GATE_URLS,
+        )
+        for name in ("host", "query", "components", "normalize")
+        for decode in ("iri", "full")
+    },
+    # Before the input axis (commit d2aac05 and earlier) the loose reading was query_params_loose, which also
+    # read a URL with an opaque path as a URL. The timed corpus carries two such texts, 'javascript:void(0)'
+    # and 'mailto:', with neither '?' nor '=', so both rules answer {} for them and both spellings do one work.
+    "utm_loose": {
+        "input": "urls",
+        "targets": {
+            "url_tools": "query_params(url, 'last', 'loose')",
+            "native": f"map_concat({loose_entries(LOOSE_FRAGMENT_QUERY)}, {loose_entries(LOOSE_QUERY)})",
+        },
+        "url_tools_before": "query_params_loose(url, 'last')",
+        "extra_gate_urls": LOOSE_ONLY_GATE_URLS,
+    },
+    "params_from_string": {
+        "input": "query_strings",
+        "url_tools_before": "query_params_from_string(qs, '&', 'last')",
+        "targets": {
+            "url_tools": "query_params(qs, 'last', 'query')",
+            "native": (
+                "map_from_entries([(split_part(p, '=', 1), split_part(p, '=', 2)) "
+                "for p in str_split(nullif(qs, ''), '&')])"
+            ),
+        },
+    },
+}

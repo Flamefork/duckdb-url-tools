@@ -19,14 +19,20 @@ These commands run anywhere; timings worth comparing come from the stand (see
 [Regression workflow](#regression-workflow)), not from a busy workstation.
 
 `--target LABEL=PATH` (repeatable) times one more build of the extension as target
-`url_tools@LABEL`: it runs every url_tools operation in its own connection and passes
-the correctness gate like any other target. Without `--target` the harness times only
-the tree's build.
+`url_tools@LABEL`. Each build runs the selected `url_tools` operations in its own
+connection. By default, the harness selects all operations. With `--filter`, it
+selects only operations whose names contain the given substring for both the
+correctness gate and timing.
+The correctness gate compares results for operations with at least two active
+targets. The harness skips the gate for single-target operations and still times
+them.
 
 `run_benchmarks.py` generates any missing parquet files in `bench/data/`, runs a
-correctness gate, and times every case. The first run needs network access to
-install `netquack` from the community repository (`--skip-netquack` benches
-without it).
+correctness gate, and times every case. It never replaces an existing file, so after
+a change to `bench/generate_data.py` regenerate all supported sizes with
+`uv run --frozen python bench/generate_data.py --sizes 10k,100k,1m --force`.
+The first run needs network access to install `netquack` from the community
+repository (`--skip-netquack` benches without it).
 
 Useful flags:
 
@@ -99,8 +105,22 @@ missing cell means that stack has no comparable form.
 | `components` | `url_components(url)` | — | — |
 | `query`, `fragment` | `url_query(url)`, `url_fragment(url)` | — | — |
 | `normalize`, `origin` | `url_normalize(url)`, `url_origin(url)` | — | — |
+| `host_iri`, `query_iri`, `components_iri`, `normalize_iri` | `url_host(url, decode := 'iri')`, … | — | — |
+| `host_full`, `query_full`, `components_full`, `normalize_full` | `url_host(url, decode := 'full')`, … | — | — |
 | `utm_loose` | `query_params(url, 'last', 'loose')` | — | `map_concat(...)` over two `regexp_extract`/`str_split` passes |
 | `params_from_string` | `query_params(qs, 'last', 'query')` | — | `map_from_entries(...)` over `str_split` |
+
+The `decode` operations take one function per decoding path: the host text
+(`url_domain` and `url_origin` read it too), the component text (path, query and
+fragment alike; the corpus escapes the query most), the whole serialization, and
+all fields at once. The timed corpus carries hosts of `xn--` labels and path
+segments with percent-escapes so that both modes do their work: on an ASCII host
+and an unescaped path `'iri'` only checks the characters. Their gate rows add two
+URLs with such a host and escapes in the path and the query (`DECODE_GATE_URLS`);
+on the shared rows every mode spells the same text.
+Use `--target` with another url_tools build that supports `decode` to check these
+rows. Each decode operation has only one active target when the run uses the
+tree's build alone.
 
 `utm_loose` is the operation the sole consumer hand-rolled before the loose input
 existed (rick/data's `utm_params_json` macro): find the fragment, shape its
