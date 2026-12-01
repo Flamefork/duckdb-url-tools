@@ -15,6 +15,23 @@ SELECT query_params('https://x/?a=1;b=2', sep := ';'),
 ----
 {a=[1], b=[2]}	{a=1, b=2}	{a=1}	{}
 
+# Runs of separators contribute no keys. The scan resumes at the next pair and consumes whole separators.
+foreach sep & ||
+
+query IIII
+WITH input AS (
+    SELECT repeat('${sep}', 1000000) AS run
+)
+SELECT query_params(run, input := 'query', sep := '${sep}'),
+       query_param(run, '', input := 'query', sep := '${sep}'),
+       query_params(run || 'a=1' || run || 'b=2' || run, 'last', 'query', '${sep}'),
+       query_param(run || 'a=1' || run || 'b=2' || run, 'b', 'last', 'query', '${sep}')
+FROM input;
+----
+{}	NULL	{a=1, b=2}	2
+
+endloop
+
 # Under 'loose' the separator splits the fragment's pseudo-query as well as the query. On a URL it is
 # looked for in the query as WHATWG serializes it, so a separator the parser percent-encodes (a space)
 # matches nothing there.

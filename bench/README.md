@@ -77,8 +77,8 @@ runs), and the stock-SQL rows drift with them — that is CPU contention, not th
 extension's code. A gate that can be tripped by a background VM is a coin flip,
 so parallel scaling stays informational. netquack/native rows never gate either.
 
-`bench/results/baseline.json` is committed on purpose; `latest.json` and
-`bench/data/` are generated and git-ignored. The baseline is a point in history
+`bench/results/baseline.json` is committed on purpose; `latest.json`,
+`counters.json`, `perf/` and `bench/data/` are generated and git-ignored. The baseline is a point in history
 and the reference for the ratios to stock SQL, taken on the stand by a full
 `measure --threads 1` of the code it is committed with: code changed after it was
 taken means taking it again. It never gates, because it was timed under other
@@ -90,6 +90,20 @@ uv run --frozen python bench/compare_results.py --baseline bench/results/baselin
 
 prints the deltas of `latest.json` against it and exits zero whatever they are;
 with no case shared by both files it exits non-zero.
+
+## Counters of one case
+
+Time cannot tell the cost of new code from a shift of the whole build — other
+inlining, another code layout. `bench/profile_driver.py` runs one case — an
+operation at one size and thread count, the `operation`, `size` and `threads` of
+a result row — on one build. It prepares the case as the harness does, warms it
+up, then runs its timed SQL in a loop. For operations that define
+`url_tools_before`, the harness selects that expression when the build's
+`query_params` predates the `input` axis. With
+`--perf-control` it lets `perf stat` or `perf record` count only that loop. The
+skill's `counters` and `record` run it on the stand under perf for the tree's
+build and a commit's, each in its own process: events per iteration, and a flat
+per-function breakdown of them.
 
 ## Operation set
 
@@ -131,12 +145,11 @@ tail after that first `?`), the opaque-path rule (a non-special scheme without a
 following `/` is read by the string's shape) and the key ending at the first `=`
 included — so both sides compute one answer; only the number of passes differs.
 
-A url_tools build of a commit from before an operation's spelling existed times
-the operation's `url_tools_before` spelling instead (`bench/config.py`), so the
-comparison with that commit stays a comparison of one work: `utm_loose` and
-`params_from_string` were `query_params_loose` and `query_params_from_string`
-up to commit `d2aac05`. The runner checks each build's `query_params` signature
-in `duckdb_functions()` once. The presence of the `input` parameter selects the
+`utm_loose` and `params_from_string` define `url_tools_before` in
+`bench/config.py`. Up to commit `d2aac05` these operations used
+`query_params_loose` and `query_params_from_string`. When the run includes
+either operation, the runner checks each build's `query_params` signature once
+in `duckdb_functions()`. The presence of the `input` parameter selects the
 SQL for both operations.
 
 Contract differences that stay in (the correctness gate pins agreement on

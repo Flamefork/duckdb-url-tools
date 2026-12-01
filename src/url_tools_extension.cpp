@@ -143,7 +143,7 @@ struct UrlToolsLocalState {
 	std::vector<UrlToolsQueryParam> query_params;
 	ankerl::unordered_dense::map<std::string_view, idx_t> query_param_index;
 	std::vector<UrlToolsQueryValue> query_values;
-	// Decoded pairs from the manual splitter. Appending a pair must not move the strings already viewed.
+	// Owns decoded MAP entries until the row is written. Appending a pair keeps the earlier string views valid.
 	std::deque<std::pair<std::string, std::string>> decoded_pairs;
 	// Sanitized and lower-cased copies of the keys/values that needed one. A deque, not a vector: the
 	// collection holds views into these strings while more are still being appended.
@@ -342,49 +342,39 @@ void UrlToolsClearQueryParams(UrlToolsLocalState &local_state) {
 	local_state.copies.clear();
 }
 
-// The query source has already removed its delimiter, so any leading '?' here belongs to the first key.
-// Ada's constructor would strip it again. In that case use the manual splitter, which also handles custom
-// separators: skip empty segments, split on the first '=', and decode each side with ada's form decoder.
-// Views point into `params` or local_state.decoded_pairs. The visitor returns false to stop at the current pair.
+// WHATWG form splitting, the one ada::url_search_params hardcodes for '&', on any separator: skip empty segments
+// and split on the first '='. Visitors decode the sides they need with ada's form decoder. The query source has
+// already removed its delimiter, so a leading '?' here belongs to the first key, where ada would strip it. ada's
+// refusal of an input over its limit has nothing to refuse here: the extension never lowers the limit from the
+// length of the longest VARCHAR. '&' goes through this loop too: reading it through ada::url_search_params instead
+// cost query_param about 7% more instructions per row (stand-bench counters, query_param/1m).
+// Views point into the query text. The visitor returns false to stop at the current pair.
 template <class Visit>
-void UrlToolsForEachPair(std::string_view query, std::string_view separator, ada::url_search_params &params,
-                         UrlToolsLocalState &local_state, Visit visit) {
-	if (query.empty()) {
-		return;
-	}
-	if (separator == "&") {
-		if (query.front() != '?') {
-			// Construct rather than reset: reset copies its input first, in case it points into the object itself.
-			params = ada::url_search_params(query);
-			for (const auto &entry : params) {
-				if (!visit(entry.first, entry.second)) {
-					break;
-				}
+void UrlToolsForEachPair(std::string_view query, std::string_view separator, Visit visit) {
+	while (!query.empty()) {
+		auto separator_index = query.find(separator);
+		if (separator_index == 0) {
+			// A run of empty segments needs only a prefix scan, starting after the separator we just found.
+			if (separator.size() == 1) {
+				query.remove_prefix(std::min(query.find_first_not_of(separator.front(), 1), query.size()));
+			} else {
+				do {
+					query.remove_prefix(separator.size());
+				} while (query.starts_with(separator));
 			}
-			return;
+			continue;
 		}
-		if (query.size() > ada::get_max_input_length()) {
+		auto current = separator_index == std::string_view::npos ? query : query.substr(0, separator_index);
+		auto equal = current.find('=');
+		auto name = equal == std::string_view::npos ? current : current.substr(0, equal);
+		auto value = equal == std::string_view::npos ? std::string_view() : current.substr(equal + 1);
+		if (!visit(name, value)) {
 			return;
-		}
-	}
-	auto input = query;
-	while (!input.empty()) {
-		auto separator_index = input.find(separator);
-		auto current = separator_index == std::string_view::npos ? input : input.substr(0, separator_index);
-		if (!current.empty()) {
-			auto equal = current.find('=');
-			auto name = equal == std::string_view::npos ? current : current.substr(0, equal);
-			auto value = equal == std::string_view::npos ? std::string_view() : current.substr(equal + 1);
-			const auto &pair = local_state.decoded_pairs.emplace_back(ada::unicode::form_urlencoded_decode(name),
-			                                                          ada::unicode::form_urlencoded_decode(value));
-			if (!visit(pair.first, pair.second)) {
-				return;
-			}
 		}
 		if (separator_index == std::string_view::npos) {
 			break;
 		}
-		input.remove_prefix(separator_index + separator.size());
+		query.remove_prefix(separator_index + separator.size());
 	}
 }
 
@@ -558,20 +548,19 @@ private:
 };
 
 // The base (a fragment's pseudo-query) is collected first. The query overrides its values key by key,
-// using the first query-side value index as the boundary. All owners outlive the write of the map row.
+// using the first query-side value index as the boundary. The decoded pairs outlive the write of the map row.
 void UrlToolsWriteParamsRow(UrlToolsMapWriter &writer, idx_t row, std::string_view base, std::string_view query,
                             std::string_view separator, QueryKeysMode keys, UrlToolsLocalState &local_state) {
-	ada::url_search_params base_pairs;
-	ada::url_search_params query_pairs;
-	UrlToolsForEachPair(base, separator, base_pairs, local_state, [&](std::string_view key, std::string_view value) {
-		UrlToolsPutQueryParam(local_state, key, value, 0, keys);
-		return true;
-	});
-	auto override_from = local_state.query_values.size();
-	UrlToolsForEachPair(query, separator, query_pairs, local_state, [&](std::string_view key, std::string_view value) {
-		UrlToolsPutQueryParam(local_state, key, value, override_from, keys);
-		return true;
-	});
+	auto collect = [&](std::string_view text, idx_t override_from) {
+		UrlToolsForEachPair(text, separator, [&](std::string_view key, std::string_view value) {
+			const auto &pair = local_state.decoded_pairs.emplace_back(ada::unicode::form_urlencoded_decode(key),
+			                                                          ada::unicode::form_urlencoded_decode(value));
+			UrlToolsPutQueryParam(local_state, pair.first, pair.second, override_from, keys);
+			return true;
+		});
+	};
+	collect(base, 0);
+	collect(query, local_state.query_values.size());
 	writer.WriteRow(row, local_state);
 	UrlToolsClearQueryParams(local_state);
 }
@@ -1390,31 +1379,29 @@ void QueryParamsScalarFun(ScalarFunction::ExecInput &input) {
 	writer.Finish();
 }
 
-// The value `key` has among the pairs of one query string — its first or last occurrence, the empty value of a
-// valueless key included — or nullopt when the string does not carry the key.
+// A view of the first or last matching value in the query text, before decoding. A valueless key yields an empty
+// view, so it still overrides a match in the fragment. nullopt means the query does not carry the key.
 std::optional<std::string_view> UrlToolsFindParam(std::string_view query, std::string_view key, QueryValuesMode mode,
-                                                  const QueryParamsOptions &options, ada::url_search_params &pairs,
-                                                  UrlToolsLocalState &local_state) {
+                                                  const QueryParamsOptions &options, UrlToolsLocalState &local_state) {
 	std::optional<std::string_view> found;
-	UrlToolsForEachPair(query, options.separator, pairs, local_state,
-	                    [&](std::string_view name, std::string_view value) {
-		                    // The map's keys are the repaired ones, so the comparison runs against those too —
-		                    // otherwise a key with ill-formed bytes would be unreachable through this function.
-		                    if (UrlToolsKeyMatches(UrlToolsWellFormed(local_state, name), key, options.keys)) {
-			                    found = value;
-			                    return mode != QueryValuesMode::FIRST;
-		                    }
-		                    return true;
-	                    });
+	UrlToolsForEachPair(query, options.separator, [&](std::string_view name, std::string_view value) {
+		// The map's keys are the repaired ones, so the comparison runs against those too —
+		// otherwise a key with ill-formed bytes would be unreachable through this function.
+		auto decoded = ada::unicode::form_urlencoded_decode(name);
+		if (UrlToolsKeyMatches(UrlToolsWellFormed(local_state, decoded), key, options.keys)) {
+			found = value;
+			return mode != QueryValuesMode::FIRST;
+		}
+		return true;
+	});
 	return found;
 }
 
-// query_param(text, key [, query_values [, input [, sep [, query_keys]]]]) -> the decoded value of one key. It stops
-// at that value: no map is built and no per-key collection happens, which is the whole reason to reach for it instead
-// of query_params(text)[key]. An absent key, a valueless key ('?flag') and a key with an empty value ('?a=') all
-// answer NULL — the same answer query_params(text)[key] gives, since an empty value is written as NULL there
-// too. A caller who needs to tell them apart asks the map for its keys, which is where that fact lives. Under the
-// loose input a key the query carries hides the fragment's, as it does in the map.
+// query_param(text, key [, query_values [, input [, sep [, query_keys]]]]) -> the decoded value of one key. It
+// decodes each visited key and keeps only a view of the selected value until the search ends. An absent key, a
+// valueless key ('?flag') and a key with an empty value ('?a=') all answer NULL, just as query_params(text)[key] does.
+// A caller who needs to tell them apart asks the map for its keys. Under the loose input a key the query carries
+// hides the fragment's, as it does in the map.
 void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
 	auto &bind_data = input.GetBindData<QueryParamsBindData>();
@@ -1428,21 +1415,18 @@ void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
 	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t, varchar_t>(
 	    texts, keys, result, input.GetRowCount(),
 	    [&](const varchar_t &text, const varchar_t &key) -> std::optional<varchar_t> {
-		    // The base is only visited when the query has no match, so they can share one owner.
-		    ada::url_search_params pairs;
-		    std::optional<std::string_view> found;
-		    UrlToolsWithParamTexts(
-		        text.view(), options.input, local_state, [&](std::string_view base, std::string_view query) {
-			        found = UrlToolsFindParam(query, key.view(), mode, options, pairs, local_state);
-			        if (!found) {
-				        found = UrlToolsFindParam(base, key.view(), mode, options, pairs, local_state);
-			        }
-		        });
 		    std::optional<varchar_t> value;
-		    if (found && !found->empty()) {
-			    value = heap.AddStringUnsafe(UrlToolsWellFormed(local_state, *found));
-		    }
-		    local_state.decoded_pairs.clear();
+		    UrlToolsWithParamTexts(text.view(), options.input, local_state,
+		                           [&](std::string_view base, std::string_view query) {
+			                           auto found = UrlToolsFindParam(query, key.view(), mode, options, local_state);
+			                           if (!found) {
+				                           found = UrlToolsFindParam(base, key.view(), mode, options, local_state);
+			                           }
+			                           if (found && !found->empty()) {
+				                           auto decoded = ada::unicode::form_urlencoded_decode(*found);
+				                           value = heap.AddStringUnsafe(UrlToolsWellFormed(local_state, decoded));
+			                           }
+		                           });
 		    local_state.copies.clear();
 		    return value;
 	    });

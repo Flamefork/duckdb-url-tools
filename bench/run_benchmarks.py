@@ -2,6 +2,8 @@ import argparse
 import json
 import time
 from collections import deque
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from statistics import median
 from typing import TypedDict
@@ -78,28 +80,26 @@ def connect(target_label: str, builds: dict[str, Path]) -> duckdb.DuckDBPyConnec
     return con
 
 
-def builds_before_input(builds: dict[str, Path]) -> set[str]:
-    older = set()
-    for label in builds:
-        with connect(label, builds) as con:
-            has_input = con.execute("""
-                SELECT bool_or(list_contains(parameters, 'input'))
-                FROM duckdb_functions()
-                WHERE function_name = 'query_params' AND function_type = 'scalar'
-                """).fetchone()[0]
-        if has_input is None:
-            raise RuntimeError(f"{label} has no query_params signature")
-        if not has_input:
-            print(f"{label} predates the input parameter; using its original query functions")
-            older.add(label)
-    return older
+def build_predates_input(label: str, con: duckdb.DuckDBPyConnection) -> bool:
+    has_input = con.execute("""
+        SELECT bool_or(list_contains(parameters, 'input'))
+        FROM duckdb_functions()
+        WHERE function_name = 'query_params' AND function_type = 'scalar'
+        """).fetchone()[0]
+    if has_input is None:
+        raise RuntimeError(f"{label} has no query_params signature")
+    if not has_input:
+        print(f"{label} predates the input parameter; using its original query functions")
+    return not has_input
 
 
-def operation_targets(spec: OperationSpec, builds: dict[str, Path], older_builds: set[str]) -> dict[str, str]:
+def operation_targets(
+    spec: OperationSpec, builds: dict[str, Path], before_input: Callable[[str], bool]
+) -> dict[str, str]:
     targets = dict(spec["targets"])
     if "url_tools" in targets:
         for label in builds:
-            if label in older_builds and "url_tools_before" in spec:
+            if "url_tools_before" in spec and before_input(label):
                 targets[label] = spec["url_tools_before"]
             else:
                 targets[label] = spec["targets"]["url_tools"]
@@ -160,22 +160,27 @@ class ResultRow(TypedDict):
     threads: int
 
 
+# The case's input and one unrecorded run of the timed SQL belong on the connection that will run the timed loop.
+def prepare_case(con: duckdb.DuckDBPyConnection, expr: str, spec: OperationSpec, size: str, threads: int) -> str:
+    dataset = spec["input"]
+    column = DATASETS[dataset]["column"]
+    path = data_path(dataset, size)
+    con.execute(f"SET threads = {threads}")
+    con.execute(f"CREATE OR REPLACE TEMP TABLE _bench_in AS SELECT {column} FROM read_parquet('{path}')")
+    timed_sql = "CREATE OR REPLACE TEMP TABLE _bench_out AS " + operation_sql(expr)
+    con.execute(timed_sql)
+    return timed_sql
+
+
 # Why the targets take turns is in bench/README.md. Shifting the order each round puts every target in every
 # position once there are at least as many rounds as targets. Returns each target's timings in milliseconds.
 def run_case(
     targets: dict[str, str], builds: dict[str, Path], spec: OperationSpec, size: str, threads: int, runs: int
 ) -> dict[str, list[float]]:
-    dataset = spec["input"]
-    column = DATASETS[dataset]["column"]
-    path = data_path(dataset, size)
-    input_sql = f"CREATE OR REPLACE TEMP TABLE _bench_in AS SELECT {column} FROM read_parquet('{path}')"
     target_runs = []
     for target_label, expr in targets.items():
         con = connect(target_label, builds)
-        con.execute(f"SET threads = {threads}")
-        con.execute(input_sql)
-        timed_sql = "CREATE OR REPLACE TEMP TABLE _bench_out AS " + operation_sql(expr)
-        con.execute(timed_sql)  # warmup, not recorded
+        timed_sql = prepare_case(con, expr, spec, size, threads)
         target_runs.append((target_label, con, timed_sql, []))
     turns = deque(target_runs)
     for _ in range(runs):
@@ -269,12 +274,15 @@ def main() -> None:
     builds = url_tools_builds(args.target)
     skipped = {"netquack"} if args.skip_netquack else set()
     bootstrap_extensions({label for spec in operations.values() for label in spec["targets"]} - skipped)
-    older_builds = (
-        builds_before_input(builds) if any("url_tools_before" in spec for spec in operations.values()) else set()
-    )
+
+    @cache
+    def before_input(label: str) -> bool:
+        with connect(label, builds) as con:
+            return build_predates_input(label, con)
+
     plan = {
         operation: {
-            label: expr for label, expr in operation_targets(spec, builds, older_builds).items() if label not in skipped
+            label: expr for label, expr in operation_targets(spec, builds, before_input).items() if label not in skipped
         }
         for operation, spec in operations.items()
     }
