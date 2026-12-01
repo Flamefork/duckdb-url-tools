@@ -229,7 +229,11 @@ QUERY_VALUES_MODES = ("raw", "first", "last", "all")
 PARSED_QUERY_VALUES_MODES = ("first", "last", "all")
 # query_param answers one value, so 'all' is a bind error there.
 POINT_QUERY_VALUES_MODES = ("first", "last")
+INPUT_MODES = ("url", "query", "loose")
+QUERY_KEYS_MODES = ("exact", "lower_case")
 separators = st.text(min_size=1, max_size=3)
+# The separator of the parameter functions: the default one, which ada splits on, or the extension's own.
+any_separator = st.one_of(st.just("&"), separators)
 
 
 # Totality: url_components never raises in any mode, whatever the input — junk parses
@@ -282,19 +286,28 @@ def test_query_values_modes_agree(url: str) -> None:
         assert maps["last"][key] == values[-1], f"'last' is not the tail of 'all' for {key!r}: {maps!r}"
 
 
-# Point/object agreement (law 3): query_param(u, k, m) is exactly query_params(u, m)[k] — for every
-# key the URL carries (empty values included) and for a key it does not carry, where both are NULL.
+# Point/object agreement (law 3): query_param(u, k, m, …) is exactly query_params(u, m, …)[k] under the same input,
+# separator and key case — for every key the text carries (empty values included) and for a key it does not carry,
+# where both are NULL. Under 'loose' that holds the fragment-and-query override to one reading on both sides.
 @PROPERTY_SETTINGS
-@example(url="https://example.com/?a=1&a=2&b=")
-@example(url="https://example.com/?%FF=1")
-@example(url="/p?flag&x=1")
-@given(url=url_inputs)
-def test_query_param_agrees_with_the_map(url: str) -> None:
+@example(url="https://example.com/?a=1&a=2&b=", input_mode="url", keys="exact", separator="&")
+@example(url="https://example.com/?%FF=1", input_mode="url", keys="exact", separator="&")
+@example(url="/p?flag&x=1", input_mode="url", keys="exact", separator="&")
+@example(url="https://x/?A=1&a=#/p?a=2&B=3", input_mode="loose", keys="lower_case", separator="&")
+@example(url="K=v1|k=v2|%FF=3", input_mode="query", keys="lower_case", separator="|")
+@given(
+    url=url_inputs,
+    input_mode=st.sampled_from(INPUT_MODES),
+    keys=st.sampled_from(QUERY_KEYS_MODES),
+    separator=any_separator,
+)
+def test_query_param_agrees_with_the_map(url: str, input_mode: str, keys: str, separator: str) -> None:
     literal = sql_literal(url)
+    options = f"'{input_mode}', {sql_literal(separator)}, '{keys}'"
     for mode in POINT_QUERY_VALUES_MODES:
-        entries = read_json(f"query_params({literal}, '{mode}')")
+        entries = read_json(f"query_params({literal}, '{mode}', {options})")
         for key in list(entries) + ["url_tools_absent_key"]:
-            point = SESSION.read(f"query_param({literal}, {sql_literal(key)}, '{mode}')")
+            point = SESSION.read(f"query_param({literal}, {sql_literal(key)}, '{mode}', {options})")
             assert not isinstance(point, UrlToolsSession.Errored), f"query_param errored: {point.message}"
             expected = entries[key] if key in entries else None
             assert point == expected, f"query_param({key!r}, {mode!r}) is {point!r}, the map says {expected!r}"
@@ -303,15 +316,37 @@ def test_query_param_agrees_with_the_map(url: str) -> None:
 # Key uniqueness is our invariant, not DuckDB's: a hand-written map vector is not validated in
 # release builds, so only the collector's dedup stands behind it. Checked on map_keys, not on the
 # JSON form — a JSON parser would silently collapse a duplicate key and hide the defect.
+# Merging the case variants of a key is the same dedup, so the key case is drawn as well, and so is the input: the
+# loose one merges two sources into one map.
 @PROPERTY_SETTINGS
-@example(url="https://example.com/?a=1&a=2&a=3", mode="all")
-@example(url="https://example.com/?%FF=1&%FE=2", mode="last")
-@given(url=url_inputs, mode=st.sampled_from(PARSED_QUERY_VALUES_MODES))
-def test_map_keys_are_unique(url: str, mode: str) -> None:
-    keys = read_json(f"map_keys((url_components({sql_literal(url)}, '{mode}')).query_params)")
-    if keys is None:
-        return
-    assert len(keys) == len(set(keys)), f"duplicate keys in the map: {keys!r}"
+@example(url="https://example.com/?a=1&a=2&a=3", mode="all", input_mode="url", keys="exact")
+@example(url="https://example.com/?%FF=1&%FE=2", mode="last", input_mode="url", keys="exact")
+@given(
+    url=url_inputs,
+    mode=st.sampled_from(PARSED_QUERY_VALUES_MODES),
+    input_mode=st.sampled_from(INPUT_MODES),
+    keys=st.sampled_from(QUERY_KEYS_MODES),
+)
+def test_map_keys_are_unique(url: str, mode: str, input_mode: str, keys: str) -> None:
+    literal = sql_literal(url)
+    for map_expr in (
+        f"(url_components({literal}, '{mode}', query_keys := '{keys}')).query_params",
+        f"query_params({literal}, '{mode}', '{input_mode}', query_keys := '{keys}')",
+    ):
+        map_keys = read_json(f"map_keys({map_expr})")
+        if map_keys is None:
+            continue
+        assert len(map_keys) == len(set(map_keys)), f"duplicate keys in {map_expr}: {map_keys!r}"
+        if keys == "lower_case":
+            assert not any(c.isascii() and c.isupper() for key in map_keys for c in key), f"{map_expr}: {map_keys!r}"
+
+
+def test_case_folded_keys_survive_loose_merge() -> None:
+    url = "'https://example.com/?A=1&a=2#/p?a=3&B=4&b=5'"
+    loose_keys = read_json(f"map_keys(query_params({url}, 'all', 'loose', query_keys := 'lower_case'))")
+    assert loose_keys == ["a", "b"], f"expected ['a', 'b'] after merging both sources, got {loose_keys!r}"
+    component_keys = read_json(f"map_keys((url_components({url}, 'all', query_keys := 'lower_case')).query_params)")
+    assert component_keys == ["a"], f"expected ['a'] from the URL query, got {component_keys!r}"
 
 
 # v1's JSON, spelled out: compact separators, keys in first-occurrence order, non-ASCII raw, '"' and
@@ -367,14 +402,16 @@ def test_last_map_matches_v1_json(url: str) -> None:
 
 
 # Raw/parsed agreement (law 5): the raw query the accessor hands back is exactly the string the param
-# functions parse — the two spellings of "the query of this URL" cannot drift apart.
+# functions parse. Restore the query delimiter so the query input skips that byte even when the first key
+# starts with '?'.
 @PROPERTY_SETTINGS
 @example(url="https://example.com/?a=1&a=2&b=%2B")
+@example(url="https://example.com/??a=1")
 @example(url="/search?q=%D0%BB&tab=products")
 @given(url=url_inputs)
 def test_raw_query_reparses_to_the_same_params(url: str) -> None:
     literal = sql_literal(url)
-    from_raw = read_json(f"query_params_from_string(url_query({literal}))")
+    from_raw = read_json(f"query_params('?' || url_query({literal}), input := 'query')")
     direct = read_json(f"query_params({literal})")
     if from_raw is None:
         # url_query was NULL, so there is no query to reparse — the URL does not parse, or it parses
@@ -604,25 +641,42 @@ def test_url_origin_total(url: str) -> None:
     assert origin != "", "url_origin answered an empty string"
 
 
-# The loose variant is total on anything at all — it is the one function whose input is not even
-# expected to be a URL — and it always yields a map, never NULL for a non-NULL input.
+# The parameter functions are total under every input, separator and key case — the loose and the query-string
+# inputs take text that is not even expected to be a URL — and query_params always yields a map, never NULL for a
+# non-NULL input, while query_param answers a value or NULL.
 @PROPERTY_SETTINGS
-@example(url="https://s.ru/#/cart?utm_source=push", mode="last")
-@example(url="Заголовок страницы?utm_source=qr", mode="all")
-@example(url="utm_source=x&utm_medium=y", mode="first")
-@example(url="just some text", mode="all")
-@given(url=url_inputs, mode=st.sampled_from(PARSED_QUERY_VALUES_MODES))
-def test_query_params_loose_total(url: str, mode: str) -> None:
-    result = read_json(f"query_params_loose({sql_literal(url)}, '{mode}')")
-    assert isinstance(result, dict), f"query_params_loose yielded {result!r}"
+@example(url="https://s.ru/#/cart?utm_source=push", mode="last", input_mode="loose", keys="exact", separator="&")
+@example(url="Заголовок страницы?utm_source=qr", mode="all", input_mode="loose", keys="lower_case", separator="&")
+@example(url="utm_source=x&utm_medium=y", mode="first", input_mode="query", keys="exact", separator="&")
+@example(url="a:b=1;C=2", mode="all", input_mode="loose", keys="lower_case", separator=";")
+@example(url="k=v1|key2=v2", mode="all", input_mode="query", keys="exact", separator="|")
+@example(url="a=1;;b=2", mode="last", input_mode="query", keys="exact", separator=";;")
+@example(url="just some text", mode="all", input_mode="url", keys="exact", separator="&")
+@given(
+    url=st.one_of(url_inputs, st.text(max_size=120)),
+    mode=st.sampled_from(PARSED_QUERY_VALUES_MODES),
+    input_mode=st.sampled_from(INPUT_MODES),
+    keys=st.sampled_from(QUERY_KEYS_MODES),
+    separator=any_separator,
+)
+def test_query_params_total(url: str, mode: str, input_mode: str, keys: str, separator: str) -> None:
+    literal = sql_literal(url)
+    options = f"'{input_mode}', {sql_literal(separator)}, '{keys}'"
+    result = read_json(f"query_params({literal}, '{mode}', {options})")
+    assert isinstance(result, dict), f"query_params({options}) yielded {result!r}"
+    if mode == "all":
+        assert all(isinstance(values, list) and values for values in result.values()), f"'all' is not lists: {result!r}"
+    for key in list(result)[:2] + ["a"]:
+        point = SESSION.read(f"query_param({literal}, {sql_literal(key)}, 'last', {options})")
+        assert not isinstance(point, UrlToolsSession.Errored), f"query_param errored: {point.message}"
 
 
-# Loose conservativity (law 6): query_params_loose only ever ADDS the parameters a fragment shaped
-# like a query carries. Where there is no such fragment — no fragment at all, a plain anchor — it is
-# query_params exactly, so a consumer can swap one for the other without auditing its URLs. An
-# unparseable input is where the two are allowed to differ (loose falls back on the string's own
-# shape), and it is asked for directly: a NULL fragment no longer identifies it, since a URL that
-# parses and carries no fragment answers NULL too.
+# Loose conservativity (law 6): the loose input only ever ADDS the parameters a fragment shaped like a query carries.
+# Where there is no such fragment — no fragment at all, a plain anchor — it is the 'url' input exactly, so a consumer
+# can swap one for the other without auditing its URLs. Two inputs are where the two are allowed to differ, and loose
+# reads both by the string's shape: an unparseable one, and a URL with an opaque path — no host and a path that does
+# not start with '/'. The check skips a little more than that: a URL with an empty host and an empty path reads the
+# same as an opaque one here.
 @PROPERTY_SETTINGS
 @example(url="https://example.com/?a=1&a=2#top")
 @example(url="https://example.com/?a=1&a=2")
@@ -630,46 +684,19 @@ def test_query_params_loose_total(url: str, mode: str) -> None:
 @given(url=url_inputs)
 def test_loose_is_conservative(url: str) -> None:
     literal = sql_literal(url)
-    unparseable = SESSION.read(f"url_components({literal}) IS NULL")
-    assert not isinstance(unparseable, UrlToolsSession.Errored), f"url_components errored: {unparseable.message}"
-    if unparseable != "false":
+    components = read_json(f"url_components({literal})")
+    if components is None:
         return
-    fragment = SESSION.read(f"url_fragment({literal})")
-    assert not isinstance(fragment, UrlToolsSession.Errored), f"url_fragment errored: {fragment.message}"
+    opaque = components["scheme"] is not None and components["host"] is None
+    if opaque and not (components["path"] or "").startswith("/"):
+        return
+    fragment = components["fragment"]
     if fragment is not None and ("?" in fragment or "=" in fragment):
         return
     for mode in PARSED_QUERY_VALUES_MODES:
-        loose = read_json(f"query_params_loose({literal}, '{mode}')")
+        loose = read_json(f"query_params({literal}, '{mode}', 'loose')")
         strict = read_json(f"query_params({literal}, '{mode}')")
         assert loose == strict, f"loose is {loose!r}, query_params({mode!r}) is {strict!r}"
-
-
-# The bare-query-string variant is total and always yields a map, even on junk that never came near
-# a URL (raw percent noise, invalid UTF-8 escapes, NULs). Its default mode is 'all', so every value
-# is a list — a single-valued key included.
-@PROPERTY_SETTINGS
-@example(query="a=%FF")
-@example(query="?a=1")
-@example(query="a=1+2")
-@example(query="=&=&a")
-@given(query=st.one_of(url_flavored_text, st.text(max_size=120)))
-def test_query_params_from_string_total(query: str) -> None:
-    result = read_json(f"query_params_from_string({sql_literal(query)})")
-    assert isinstance(result, dict), f"query_params_from_string yielded {result!r}"
-    assert all(isinstance(values, list) and values for values in result.values()), f"'all' is not lists: {result!r}"
-
-
-# The custom separator accepts any non-empty separator and stays total.
-@PROPERTY_SETTINGS
-@example(query="k=v1|key2=v2", separator="|")
-@example(query="a=1;;b=2", separator=";;")
-@given(
-    query=st.one_of(url_flavored_text, st.text(max_size=120)),
-    separator=separators,
-)
-def test_query_params_from_string_separator_total(query: str, separator: str) -> None:
-    result = read_json(f"query_params_from_string({sql_literal(query)}, {sql_literal(separator)})")
-    assert isinstance(result, dict), f"the custom separator yielded {result!r}"
 
 
 # Differential oracle: Python's urlencode emits WHATWG-compatible form encoding
@@ -683,7 +710,7 @@ def test_query_params_from_string_separator_total(query: str, separator: str) ->
 @given(params=st.dictionaries(st.text(max_size=20), st.text(max_size=20), max_size=8))
 def test_urlencode_round_trip(params: dict[str, str]) -> None:
     encoded = urlencode(params)
-    result = read_json(f"query_params_from_string({sql_literal(encoded)}, '&', 'last')")
+    result = read_json(f"query_params({sql_literal(encoded)}, 'last', 'query')")
     expected = {key: value or None for key, value in params.items()}
     assert result == expected, f"urlencode({params!r}) = {encoded!r} decoded to {result!r}"
 
@@ -693,7 +720,6 @@ def test_urlencode_round_trip(params: dict[str, str]) -> None:
 AXIS_FUNCTIONS = [
     ("url_components", "u", QUERY_VALUES_MODES),
     ("query_params", "u", PARSED_QUERY_VALUES_MODES),
-    ("query_params_loose", "u", PARSED_QUERY_VALUES_MODES),
     ("query_param", "u, k", POINT_QUERY_VALUES_MODES),
 ]
 
@@ -719,17 +745,18 @@ def surface_calls(separator: str) -> list[str]:
         calls.append(f"{function}({args})")
         calls += [f"{function}({args}, '{mode}')" for mode in modes]
         calls += [f"{function}({args}, query_values := '{mode}')" for mode in modes]
-    calls += [
-        "query_params_from_string(u)",
-        f"query_params_from_string(u, {sep})",
-        f"query_params_from_string(u, sep := {sep})",
-    ]
-    for mode in PARSED_QUERY_VALUES_MODES:
-        calls += [
-            f"query_params_from_string(u, {sep}, '{mode}')",
-            f"query_params_from_string(u, query_values := '{mode}')",
-            f"query_params_from_string(u, sep := {sep}, query_values := '{mode}')",
-        ]
+    # The input, separator and key-case options of the parameter functions, positional and named: every input
+    # with the default separator and the drawn one, under either key case.
+    calls += [f"url_components(u, '{mode}', query_keys := 'lower_case')" for mode in PARSED_QUERY_VALUES_MODES]
+    for input_mode in INPUT_MODES:
+        for keys in QUERY_KEYS_MODES:
+            calls += [
+                f"query_params(u, 'all', '{input_mode}', '&', '{keys}')",
+                f"query_params(u, 'last', '{input_mode}', {sep}, '{keys}')",
+                f"query_params(u, input := '{input_mode}', sep := {sep}, query_keys := '{keys}', query_values := 'first')",
+                f"query_param(u, k, 'first', '{input_mode}', '&', '{keys}')",
+                f"query_param(u, k, query_keys := '{keys}', sep := {sep}, input := '{input_mode}')",
+            ]
     return calls
 
 
@@ -781,6 +808,7 @@ PROPERTIES = [
     test_query_values_modes_agree,
     test_query_param_agrees_with_the_map,
     test_map_keys_are_unique,
+    test_case_folded_keys_survive_loose_merge,
     test_last_map_matches_v1_json,
     test_raw_query_reparses_to_the_same_params,
     test_accessors_agree_with_components,
@@ -790,10 +818,8 @@ PROPERTIES = [
     test_url_origin_total,
     test_decode_total,
     test_iri_ascii_grammar,
-    test_query_params_loose_total,
+    test_query_params_total,
     test_loose_is_conservative,
-    test_query_params_from_string_total,
-    test_query_params_from_string_separator_total,
     test_urlencode_round_trip,
     test_rows_are_isolated,
 ]

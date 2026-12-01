@@ -1,0 +1,159 @@
+# name: test/sql/query_params_input_query.test
+# description: query_params with input 'query' parses a bare query string into a decoded MAP
+# group: [sql]
+
+require url_tools
+
+require json
+
+# Bare query string, no URL around it (tracking params, url_tags, referrer fields). The default is
+# 'all': every key carries every one of its values in occurrence order.
+query II
+SELECT query_params('utm_source=yandex&utm_medium=cpc&utm_campaign=%D0%BB', input := 'query'),
+       typeof(query_params('a=1', input := 'query'));
+----
+{utm_source=[yandex], utm_medium=[cpc], utm_campaign=[л]}	MAP(VARCHAR, VARCHAR[])
+
+# The values axis selects the result type, exactly as it does on a URL.
+query IIII
+SELECT query_params('a=1&b=2&a=3', input := 'query'),
+       query_params('a=1&b=2&a=3', 'first', input := 'query'),
+       query_params('a=1&b=2&a=3', 'last', input := 'query'),
+       typeof(query_params('a=1', 'last', input := 'query'));
+----
+{a=[1, 3], b=[2]}	{a=1, b=2}	{a=3, b=2}	MAP(VARCHAR, VARCHAR)
+
+# A leading '?' is tolerated.
+query I
+SELECT query_params('?a=1&b=2', 'last', input := 'query');
+----
+{a=1, b=2}
+
+# WHATWG form semantics: '+' as space, valueless keys, '=' inside values, repeats resolve per mode.
+# A valueless key keeps its key and answers NULL — 'flag' and 'flag=' are one and the same pair.
+query III
+SELECT query_params('plus=a+b&flag&eq=a=b&dup=1&dup=2', 'last', input := 'query'),
+       query_params('plus=a+b&flag&eq=a=b&dup=1&dup=2', input := 'query'),
+       query_params('flag', 'last', input := 'query') = query_params('flag=', 'last', input := 'query');
+----
+{plus=a b, flag=NULL, eq='a=b', dup=2}	{plus=[a b], flag=[NULL], eq=['a=b'], dup=[1, 2]}	true
+
+# Empty string yields an empty map; NULL propagates.
+query II
+SELECT query_params('', input := 'query'), query_params(NULL, input := 'query');
+----
+{}	NULL
+
+# Custom pair separator, same decode semantics: '+' as space, key ends at the first '=', empty
+# segments skipped. The values axis composes with it.
+query II
+SELECT query_params('foo=bar|plus=a+b%20c|eq=a=b||dup=1|dup=2', 'last', input := 'query', sep := '|'),
+       query_params('k=v1|k2=v2', 'all', input := 'query', sep := '|');
+----
+{foo=bar, plus=a b c, eq='a=b', dup=2}	{k=[v1], k2=[v2]}
+
+# A percent-encoded '&' inside a value survives a non-'&' separator.
+query I
+SELECT query_params('a=x%26y|b=2', 'last', input := 'query', sep := '|');
+----
+{a=x&y, b=2}
+
+# Separator is a substring, not a character set; explicit '&' matches the default.
+query II
+SELECT query_params('a=1||b=2', 'last', input := 'query', sep := '||'),
+       query_params('a=1&b=2', input := 'query', sep := '&') = query_params('a=1&b=2', input := 'query');
+----
+{a=1, b=2}	true
+
+# The separator is a constant of the call, resolved by the binder like the axis: an ENUM is cast to
+# VARCHAR there, and a column, a NULL or an empty string is a caller bug, loud at bind — by position
+# and by name alike.
+query II
+SELECT query_params('a=1|b=2', 'last', 'query', '|'::ENUM ('|')),
+       query_params('a=1;b=2', input := 'query', sep := ';' || '', query_values := 'last');
+----
+{a=1, b=2}	{a=1, b=2}
+
+statement error
+SELECT query_params(qs, 'last', 'query', sep) FROM (VALUES ('a=1|b=2', '|')) t(qs, sep);
+----
+Binder Error: query_params: sep must be a constant, a non-empty string
+
+statement error
+SELECT query_params(qs, input := 'query', sep := s) FROM (VALUES ('a=1|b=2', '|')) t(qs, s);
+----
+Binder Error: query_params: sep must be a constant, a non-empty string
+
+statement error
+SELECT query_params('a=1', 'all', 'query', '');
+----
+Binder Error: query_params: sep must not be empty
+
+statement error
+SELECT query_params('a=1', input := 'query', sep := '');
+----
+Binder Error: query_params: sep must not be empty
+
+foreach null_sep 'all','query',NULL 'all','query',NULL::VARCHAR input:='query',sep:=NULL input:='query',sep:=NULL::VARCHAR
+
+statement error
+SELECT query_params('a=1', ${null_sep});
+----
+Binder Error: query_params: sep must not be NULL, expected a non-empty string
+
+endloop
+
+# A bind error is not a row's error: TRY around the call does not swallow it, and neither does a CASE
+# branch that never runs — the same as for the axis.
+statement error
+SELECT TRY(query_params('a=1', input := 'query', sep := ''));
+----
+Binder Error: query_params: sep must not be empty
+
+statement error
+SELECT CASE WHEN false THEN query_params('a=1', input := 'query', sep := 'bad'::INTEGER::VARCHAR) END;
+----
+Conversion Error
+
+# A NULL input row still answers NULL under a custom separator.
+query I
+SELECT query_params(NULL, input := 'query', sep := '|');
+----
+NULL
+
+# The axis, in contrast, selects the result type and is resolved by the binder.
+statement error
+SELECT query_params('a=1', 'bogus', input := 'query');
+----
+Binder Error: query_params: unknown query_values 'bogus', expected one of 'all', 'first', 'last'
+
+statement error
+SELECT query_params('a=1', NULL, input := 'query');
+----
+Binder Error: query_params: query_values must not be NULL, expected one of 'all', 'first', 'last'
+
+statement error
+SELECT query_params('a=1', m, input := 'query') FROM (VALUES ('last')) t(m);
+----
+Binder Error: query_params: query_values must be a constant, one of 'all', 'first', 'last'
+
+# v1 compatibility anchor: the 'last' map cast to JSON is what v1 wrote, byte for byte.
+query I
+SELECT CAST(query_params('utm_source=yandex&plus=a+b', 'last', input := 'query') AS JSON);
+----
+{"utm_source":"yandex","plus":"a b"}
+
+# Dedup is linear, not quadratic: a many-unique-key value parses fully.
+# 5000 keys k0..k4999, value "v": deterministic cardinality and serialized length.
+query II
+SELECT cardinality(query_params((SELECT string_agg('k' || i || '=v', '&') FROM range(5000) t(i)), input := 'query')),
+       length(CAST(query_params((SELECT string_agg('k' || i || '=v', '&') FROM range(5000) t(i)), 'last', input := 'query') AS JSON));
+----
+5000	58891
+
+# First-occurrence key order and per-mode value selection still hold at scale.
+query II
+SELECT query_params((SELECT string_agg('k' || (i % 3) || '=' || i, '&') FROM range(3000) t(i)), 'last', input := 'query'),
+       query_params((SELECT string_agg('k' || (i % 3) || '=' || i, '&') FROM range(6) t(i)), input := 'query');
+----
+{k0=2997, k1=2998, k2=2999}	{k0=[0, 3], k1=[1, 4], k2=[2, 5]}

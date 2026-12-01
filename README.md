@@ -68,13 +68,13 @@ SELECT query_params('myapp://open?screen=cart&promo=x&promo=y', 'last');
 SELECT url_domain('https://m.ozon.ru/p/1'), url_domain('https://shop.example.co.uk/');
 -- ozon.ru, example.co.uk
 
-SELECT query_params_loose('https://shop.ru/#/cart?utm_source=push', 'last');
+SELECT query_params('https://shop.ru/#/cart?UTM_Source=push', 'last', input := 'loose', query_keys := 'lower_case');
 -- {utm_source=push}
 ```
 
 ## Query parameter semantics
 
-`url_components`, `query_params`, `query_params_from_string`, `query_params_loose`, and `query_param` read the query through the same `query_values` axis. The axis selects **how the values are reported**. The key set and the key order (first occurrence) are the same in each mode, and each key appears exactly one time.
+`url_components`, `query_params`, and `query_param` read the query through the same `query_values` axis. The axis selects **how the values are reported**. The key set and the key order (first occurrence) are the same in each mode, and each key appears exactly one time.
 
 | `query_values` | result | values |
 |---|---|---|
@@ -87,17 +87,28 @@ The default of each function is the mode with the lowest cost:
 | function | default | accepts |
 |---|---|---|
 | `url_components` | `'raw'` | `'raw'`, `'first'`, `'last'`, `'all'` |
-| `query_params`, `query_params_from_string`, `query_params_loose` | `'all'` | `'first'`, `'last'`, `'all'` |
+| `query_params` | `'all'` | `'first'`, `'last'`, `'all'` |
 | `query_param` | `'last'` | `'first'`, `'last'` — a scalar result has no `'all'` form |
 
 **`query_values` selects the result type, so it must be a constant.** An unknown mode, a `NULL`, or a column reference causes a bind-time error. You can also give each optional argument by name, the same as in core DuckDB:
 
 ```sql
-SELECT query_params_from_string('a=1&b=2', query_values := 'last');   -- leaves `sep` at its default
+SELECT query_params('https://example.com/?a=1;b=2', sep := ';');   -- leaves `query_values` and `input` at their defaults
 SELECT url_components('https://example.com/?id=1&id=2', query_values := 'all');
 ```
 
 DuckDB checks the names: an unknown name is an error, and after a named argument each later argument must be named too.
+
+The key case is a second axis, `query_keys`, on the same three functions. `'exact'` (the default) keeps each key as written. `'lower_case'` lower-cases the ASCII letters `A`–`Z` of each key after it is decoded, and keeps every other character. The case variants of a key then merge into one key at the place of the first one, with their values in occurrence order, and `query_values` takes the first, the last or all values of the merged key. `query_param` looks the key up the same way. Ad platforms spell UTM keys in any case, so this is how you read them as one:
+
+```sql
+SELECT query_params('https://example.com/?UTM_Source=a&utm_source=b&Utm_Medium=c', query_keys := 'lower_case');
+-- {utm_source=[a, b], utm_medium=[c]}
+SELECT query_param('https://example.com/?UTM_Source=a', 'utm_source', query_keys := 'lower_case');
+-- a
+```
+
+`query_keys` is a constant of the call, like `query_values`. On `url_components` it needs a parsed mode: `'raw'` collects no keys, so `'lower_case'` with `'raw'` (the default) is a bind-time error.
 
 The values decode with WHATWG form semantics: percent-escapes, and `+` as a space. A pair without `=` is a key with no value. So `?flag` and `?flag=` are the same pair, and both values are `NULL` — an empty value never becomes an empty string. The one empty string in the output is a map key (`?=1` → `{'': '1'}`): that key is present, and DuckDB does not permit a `NULL` map key. Percent-decoded bytes that are not valid UTF-8 become U+FFFD, so the output is always valid UTF-8.
 
@@ -109,7 +120,7 @@ SELECT query_params('https://example.com/?flag&empty=&a=1', 'last');
 A `MAP` result holds the same object that a JSON string would hold, with no serialize/parse round trip. `CAST(m AS JSON)` gives the JSON text when you need it:
 
 ```sql
-SELECT CAST(query_params_from_string('utm_source=yandex&plus=a+b', query_values := 'last') AS JSON);
+SELECT CAST(query_params('utm_source=yandex&plus=a+b', 'last', input := 'query') AS JSON);
 -- {"utm_source":"yandex","plus":"a b"}
 ```
 
@@ -117,7 +128,7 @@ SELECT CAST(query_params_from_string('utm_source=yandex&plus=a+b', query_values 
 
 Parse a URL:
 
-- [`url_components(url[, query_values[, verbatim_path_schemes[, decode]]])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
+- [`url_components(url[, query_values[, verbatim_path_schemes[, decode[, query_keys]]]])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
 - [`url_scheme`, `url_host`, `url_port`, `url_path`, `url_query`, `url_fragment`](#component-accessors) — one component, without the struct.
 - [`verbatim_path_schemes`](#verbatim-path-schemes) — schemes whose tail after the host is text, not a URL path.
 - [`decode`](#decoding) — the URL text as WHATWG serializes it, as an IRI, or fully decoded.
@@ -130,12 +141,12 @@ Transform a URL:
 
 Extract query parameters:
 
-- [`query_params(url[, query_values])`](#query_params) — the decoded parameters of a URL as a `MAP`.
-- [`query_param(url, key[, query_values])`](#query_param) — the decoded value of one key as `VARCHAR`.
-- [`query_params_from_string(query[, sep[, query_values]])`](#query_params_from_string) — the parameters of a bare query string, with an optional custom pair separator.
-- [`query_params_loose(text[, query_values])`](#query_params_loose) — the parameters of a string that has them but is not a well-formed URL (an SPA fragment, a page title, a bare query string).
+- [`query_params(text[, query_values[, input[, sep[, query_keys]]]])`](#query_params) — the decoded parameters of a URL, a query string or a marketing string as a `MAP`.
+- [`query_param(text, key[, query_values[, input[, sep[, query_keys]]]])`](#query_param) — the decoded value of one key as `VARCHAR`.
+- [`input`](#input-format) — where in the text the parameters are: the query of a URL, the whole text, or a loose reading of strings that are not well-formed URLs.
+- [`sep`](#pair-separator) — the pair separator, `&` by default.
 
-The four functions that make parameters share the [`query_values` axis and the decoding rules](#query-parameter-semantics) above.
+The three functions that make parameters share the [`query_values` and `query_keys` axes and the decoding rules](#query-parameter-semantics) above.
 
 ### `url_components`
 
@@ -296,7 +307,7 @@ The answer is `NULL` where WHATWG gives the URL an opaque origin — a non-speci
 
 ### `query_params`
 
-`query_params` extracts the decoded query parameters of a URL as a `MAP`. It accepts the same inputs as `url_components`. Input without a query that parses gives an empty map.
+`query_params` extracts the decoded query parameters of a text as a `MAP`. By default the text is a URL, and it accepts the same inputs as `url_components`; [`input`](#input-format) reads other kinds of text. A text without parameters gives an empty map, and `NULL` gives `NULL`.
 
 ```sql
 SELECT query_params('myapp://open?screen=cart&promo=x&promo=y');
@@ -310,61 +321,49 @@ The default `query_values` is `'all'` — see [Query parameter semantics](#query
 
 ### `query_param`
 
-`query_param` returns the decoded value of one key as `VARCHAR`. It does not build a map.
+`query_param` returns the decoded value of one key as `VARCHAR` and takes the same `input`, `sep` and `query_keys` as `query_params`. Its answer equals a lookup in that map with the same options. With `query_keys := 'lower_case'`, the lookup also folds the ASCII letters of the requested key to lowercase.
 
 ```sql
 SELECT query_param('https://example.com/?utm_source=duckdb&id=1', 'utm_source');
 -- duckdb
+SELECT query_param('wp1=fb_smm|wp2=post', 'wp2', input := 'query', sep := '|');
+-- post
+SELECT query_param('https://x/?a=1', 'A', query_keys := 'lower_case');
+-- 1
 ```
 
-`query_values` is `'last'` (the default) or `'first'`. A scalar result has no `'all'` form — use `query_params(url, 'all')` for that. An absent key, a key with no value (`?flag`), and a key with an empty value (`?a=`) each give `NULL`. To see that a key is present, use `map_contains` or `map_keys` on the `query_params` map.
+`query_values` is `'last'` (the default) or `'first'`. A scalar result has no `'all'` form — use `query_params(text, 'all')` for that. An absent key, a key with no value (`?flag`), and a key with an empty value (`?a=`) each give `NULL`. To see that a key is present, use `map_contains` or `map_keys` on the `query_params` map.
 
-### `query_params_from_string`
+### Input format
 
-`query_params_from_string` parses a bare query string (`utm_source=x&utm_medium=y`, with no URL around it) into the same `MAP`. A leading `?` is permitted.
+`input` tells `query_params` and `query_param` where in the text the parameters are. It is a constant of the call; an unknown value, a `NULL` or a column is a bind-time error.
+
+| `input` | the parameters are |
+|---|---|
+| `'url'` (default) | the query of a URL: an absolute URL of any scheme, or a path from `/`. Text that does not parse has none. |
+| `'query'` | the whole text, a bare query string (`utm_source=x&utm_medium=y`). One leading `?` is skipped. |
+| `'loose'` | where a marketing string carries them: a single-page-app fragment, the tail of a page title after `?`, a bare query string. The rules are below. |
 
 ```sql
-SELECT query_params_from_string('utm_source=yandex&plus=a+b', query_values := 'last');
+SELECT query_params('utm_source=yandex&plus=a+b', 'last', input := 'query');
 -- {utm_source=yandex, plus=a b}
-```
-
-The optional pair separator `sep` (default `&`) is for formats such as `key=v1|key2=v2`:
-
-```sql
-SELECT query_params_from_string('wp1=fb_smm|wp2=post+15%2F06', '|', 'last');
--- {wp1=fb_smm, wp2=post 15/06}
-```
-
-A custom separator changes nothing else — the same WHATWG form decoding applies.
-
-The separator is a constant of the call, like `query_values`: a column, a `NULL` or an empty string is rejected when the query is bound, before any row is read.
-
-```sql
-SELECT query_params_from_string(qs, sep) FROM (VALUES ('a=1|b=2', '|')) t(qs, sep);
--- Binder Error: query_params_from_string: sep must be a constant, a non-empty string
-SELECT query_params_from_string('a=1', '');
--- Binder Error: query_params_from_string: sep must not be empty
-```
-
-### `query_params_loose`
-
-`query_params_loose` extracts the parameters of a string that has them but is not a well-formed URL: a single-page-app fragment (`https://shop.ru/#/cart?utm_source=push`), a page title with a query tail (`Заголовок?utm_source=qr`), a bare query string (`utm_source=x&utm_medium=y`). The result is the same `MAP` with the same `query_values` axis as `query_params`. The pair separator is `&`.
-
-```sql
-SELECT query_params_loose('https://shop.ru/#/cart?utm_source=push', 'last');
+SELECT query_params('https://x/??a=1', 'last');
+-- {?a=1}
+SELECT query_params('https://shop.ru/#/cart?utm_source=push', 'last', input := 'loose');
 -- {utm_source=push}
-
-SELECT query_params_loose('Заголовок страницы?utm_source=qr', 'last'), query_params_loose('https://shop.ru/p#top');
+SELECT query_params('Заголовок страницы?utm_source=qr', 'last', input := 'loose'), query_params('https://shop.ru/p#top', input := 'loose');
 -- {utm_source=qr}, {}
 ```
 
-The rules, in order:
+The `'loose'` rules, in order:
 
-1. **The input parses as a URL.** The fragment gives the base parameters, and the query overrides them: a key that the query has takes only the query's values, and the keys that only the query has come last.
+1. **The text is a URL with a hierarchical path**, such as `https://x/p`, `file:///p`, or `myapp:/p`. A path starting at `/` is also read this way. The fragment gives the base parameters. The query replaces the values for keys found in both and appends any keys found only in the query.
 
    ```sql
-   SELECT query_params_loose('https://shop.ru/?utm_source=url#/cart?utm_source=frag&promo=x', 'last');
+   SELECT query_params('https://shop.ru/?utm_source=url#/cart?utm_source=frag&promo=x', 'last', input := 'loose');
    -- {utm_source=url, promo=x}   -- the query overrides the fragment
+   SELECT query_params('myapp:/p?a=1#b=2', 'last', input := 'loose');
+   -- {b=2, a=1}
    ```
 
    The text before the fragment's first `?` decides what the fragment contributes:
@@ -373,15 +372,40 @@ The rules, in order:
    - with no `=` and no `?`, the fragment contributes nothing.
 
    ```sql
-   SELECT query_params_loose('https://shop.ru/cb#access_token=t&next=/page?x=1', 'last');
+   SELECT query_params('https://shop.ru/cb#access_token=t&next=/page?x=1', 'last', input := 'loose');
    -- {access_token=t, next='/page?x=1'}   -- the fragment IS the query string
    ```
 
-2. **The input does not parse.** The text after its first `?` is the query string. If the input has no `?` but has a `=`, the full input is the query string.
+2. **Unparseable text or a URL with an opaque path.** An opaque path follows a non-special scheme with no `/` immediately after its colon, as in `mailto:a@b` or `a:b=1&c=2`. Everything after the first `?` is the query string, including any `#`. If there is no `?` but there is an `=`, the full text is the query string. Otherwise the text has no parameters. For inputs such as `#top` or `hello world`, `query_params` returns `{}` and `query_param` returns `NULL`.
 
-3. **Neither.** The result is an empty map. The `=` requirement keeps plain anchors (`#top`) and prose out of the result.
+   ```sql
+   SELECT query_params('a:b=1&c=2', 'last', input := 'loose'), query_params('mailto:a@b?subject=x#y=2', 'last', input := 'loose');
+   -- {'a:b'=1, c=2}, {subject='x#y=2'}
+   ```
 
-For a URL whose fragment has no `?` and no `=`, `query_params_loose` is exactly `query_params`.
+For a URL with a hierarchical path whose fragment has no `?` and no `=`, `'loose'` is exactly `'url'`. With `query_keys := 'lower_case'` the query overrides the fragment by the lower-cased key.
+
+### Pair separator
+
+`sep` (default `&`) splits the pairs under every `input`, for formats such as `key=v1|key2=v2` or `a=1;b=2`. Under `'loose'` it splits the fragment's parameters as well as the query's. A custom separator changes nothing else — the same WHATWG form decoding applies, and empty pairs are skipped.
+
+```sql
+SELECT query_params('wp1=fb_smm|wp2=post+15%2F06', 'last', input := 'query', sep := '|');
+-- {wp1=fb_smm, wp2=post 15/06}
+SELECT query_params('https://example.com/?a=1;b=2', 'last', sep := ';');
+-- {a=1, b=2}
+```
+
+In a URL the separator is looked for in the query as the WHATWG parser writes it, so a separator the parser percent-encodes in a query — a space, `"`, `<`, `>`, a non-ASCII character — matches nothing there (`query_params('https://x/?a=1 b=2', sep := ' ')` → `{a=['1 b=2']}`). Under `'query'`, and for text `'loose'` reads by its shape, it is looked for in the text itself.
+
+The separator is a constant of the call, like `query_values`: a column, a `NULL` or an empty string is rejected when the query is bound, before any row is read.
+
+```sql
+SELECT query_params(qs, 'all', 'query', sep) FROM (VALUES ('a=1|b=2', '|')) t(qs, sep);
+-- Binder Error: query_params: sep must be a constant, a non-empty string
+SELECT query_params('a=1', input := 'query', sep := '');
+-- Binder Error: query_params: sep must not be empty
+```
 
 ## Development
 

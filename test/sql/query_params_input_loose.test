@@ -1,0 +1,206 @@
+# name: test/sql/query_params_input_loose.test
+# description: query_params with input 'loose' extracts parameters from strings that carry them without being URLs
+# group: [sql]
+
+require url_tools
+
+require json
+
+# A single-page app hangs its parameters off the fragment's route, so the tail after its FIRST '?' is
+# a query. First, not last: a query starts where the first '?' is, and a later '?' sits inside a value
+# ('next=/a?b=1'), exactly as it does in a real URL. Taking the LAST one would answer {b=1} for the
+# second URL and silently drop utm_source.
+query II
+SELECT query_params('https://s.ru/#/cart?utm_source=push', 'last', input := 'loose'),
+       query_params('https://s.ru/#/cart?utm_source=push&next=/a?b=1', 'last', input := 'loose');
+----
+{utm_source=push}	{utm_source=push, next='/a?b=1'}
+
+# Past that first '?' the tail is a query string like any other, so a further '?' is not a separator
+# but a character in the key — the pair separator is sep, '&' by default. An empty route in front of the '?' has
+# no '=' either, so it takes the same branch.
+query III
+SELECT query_params('https://s.ru/#/a?b?c=1', 'last', input := 'loose'),
+       query_params('https://s.ru/#/a?b?utm_source=push', 'last', input := 'loose'),
+       query_params('https://s.ru/#?a=1', 'last', input := 'loose');
+----
+{b?c=1}	{b?utm_source=push}	{a=1}
+
+# Which reading a fragment gets is decided by the text in FRONT of its first '?': a '=' there means
+# the fragment already IS a query string, so the WHOLE of it is parsed and a '?' inside a value is
+# just a character. The OAuth implicit flow is exactly this shape — read as a route with a query tail
+# it would answer {x=1} and silently drop the token.
+query II
+SELECT query_params('https://x/p#access_token=t&next=/page?x=1', 'last', input := 'loose'),
+       query_params('https://x/p#access_token=t&next=/page?x=1', 'all', input := 'loose');
+----
+{access_token=t, next='/page?x=1'}	{access_token=[t], next=['/page?x=1']}
+
+# The query still overrides such a fragment key by key — deciding what the fragment IS does not make
+# it a peer of the query.
+query I
+SELECT query_params('https://x/p?next=q#access_token=t&next=/page?x=1', 'last', input := 'loose');
+----
+{access_token=t, next=q}
+
+# The two sources are not peers: the fragment's pseudo-query is the base, the real query overrides
+# it. A colliding key keeps its base position (key order is base-first) and takes ONLY the query's
+# values — 'all' shows it: the fragment's a=2&a=3 are dropped, not appended to.
+query II
+SELECT query_params('https://s.ru/?a=1#/p?a=2&b=3', 'last', input := 'loose'),
+       query_params('https://s.ru/?a=1&a=9#/p?a=2&a=3&b=4', 'all', input := 'loose');
+----
+{a=1, b=3}	{a=[1, 9], b=[4]}
+
+# A key the query does NOT carry keeps the fragment's values, and a key only the query carries lands
+# after the fragment's keys.
+query II
+SELECT query_params('https://s.ru/?q=1#a=2&b=3', 'last', input := 'loose'),
+       query_params('https://s.ru/?q=1#a=2&a=3', 'all', input := 'loose');
+----
+{a=2, b=3, q=1}	{a=[2, 3], q=[1]}
+
+# The '=' requirement is what keeps a plain anchor out: '#top' is a place on the page, not a
+# parameter. A fragment shaped like a query ('#access_token=...', the OAuth implicit flow) is one.
+query II
+SELECT query_params('https://s.ru/p#top', 'last', input := 'loose'),
+       query_params('https://s.ru/p#access_token=t&state=s', 'last', input := 'loose');
+----
+{}	{access_token=t, state=s}
+
+# A string that is not a URL at all: its parameters start at its FIRST '?' (a page title in front of
+# a query tail), or the whole string is one query when it has no '?' but does have a '='.
+query III
+SELECT query_params('Заголовок страницы?utm_source=qr', 'last', input := 'loose'),
+       query_params('utm_source=x&utm_medium=y', 'last', input := 'loose'),
+       query_params('just some text', 'last', input := 'loose');
+----
+{utm_source=qr}	{utm_source=x, utm_medium=y}	{}
+
+# Only a URL with a hierarchical path is read as a URL. One with an opaque path is read by the string's
+# shape, as if it did not parse: otherwise any few letters before a ':' would be a scheme that hides the
+# parameters ('a:b=1&c=2' would answer {}). Past the first '?' is the query, '#' included — a mailto's
+# fragment lands in the value; without a '?' a '=' makes the whole text one query. A protocol-relative
+# input does not parse at all and takes the same reading.
+query IIIIII
+SELECT query_params('mailto:x=1', 'last', input := 'loose'),
+       query_params('a:b=1&c=2', 'last', input := 'loose'),
+       query_params('mailto:a@b?subject=x#y=2', 'last', input := 'loose'),
+       query_params('localhost:8080/p?a=1', 'last', input := 'loose'),
+       query_params('ref:src=x', 'last', input := 'loose'),
+       query_params('//x.com/p?a=1', 'last', input := 'loose');
+----
+{'mailto:x'=1}	{'a:b'=1, c=2}	{subject='x#y=2'}	{a=1}	{'ref:src'=x}	{a=1}
+
+# A URL read as a URL keeps its reading whatever its path holds: a '=' in a hierarchical path is not a
+# parameter. The sign is the path, not the host: 'file:///p' has an empty host and a hierarchical path,
+# so its query and fragment both count, and a custom scheme with a host is a deeplink like any URL.
+query III
+SELECT query_params('https://x/a=b', input := 'loose'),
+       query_params('file:///p?a=1#b=2', 'last', input := 'loose'),
+       query_params('myapp://open?screen=cart', 'last', input := 'loose');
+----
+{}	{b=2, a=1}	{screen=cart}
+
+# Law 6 (conservativity): on a URL with a hierarchical path whose fragment carries neither '?' nor '=',
+# loose IS the 'url' input — no fragment, a plain anchor, and a relative path alike.
+query I
+SELECT count(*) FILTER (WHERE query_params(u, 'all', input := 'loose') IS DISTINCT FROM query_params(u, 'all'))
+FROM (VALUES
+    ('https://s.ru/?a=1'),
+    ('https://s.ru/?a=1&b=2&a=3#top'),
+    ('https://s.ru/path'),
+    ('/rel?c=d#anchor'),
+    ('myapp://open?screen=cart'),
+    (NULL)
+) t(u);
+----
+0
+
+# The values axis is the same one every input carries, and it selects the result type.
+query IIII
+SELECT query_params('https://s.ru/?a=1&a=2#b=3', input := 'loose'),
+       query_params('https://s.ru/?a=1&a=2#b=3', 'first', input := 'loose'),
+       typeof(query_params('https://s.ru/', input := 'loose')),
+       typeof(query_params('https://s.ru/', 'last', input := 'loose'));
+----
+{b=[3], a=[1, 2]}	{b=3, a=1}	MAP(VARCHAR, VARCHAR[])	MAP(VARCHAR, VARCHAR)
+
+# Key-set invariance across modes, and one entry per key however many times it repeats on either side.
+query III
+SELECT map_keys(query_params('https://s.ru/?a=1&a=2#a=0&b=3', 'first', input := 'loose')),
+       map_keys(query_params('https://s.ru/?a=1&a=2#a=0&b=3', 'all', input := 'loose')),
+       cardinality(query_params('https://s.ru/?a=1&a=2#a=0&b=3', 'all', input := 'loose'));
+----
+[a, b]	[a, b]	2
+
+# Decoding is unchanged: WHATWG form semantics on both sides of the merge ('+' as space,
+# percent-escapes), and the pair separator is sep, '&' by default.
+query II
+SELECT query_params('https://s.ru/?q=%D0%BB&plus=a+b', 'last', input := 'loose'),
+       query_params('https://s.ru/#/p?q=a+b&e=%20x', 'last', input := 'loose');
+----
+{q=л, plus=a b}	{q=a b, e=' x'}
+
+# Empty input is an empty map (there is no URL, but there are no parameters either); NULL input is
+# the one NULL map. Junk never raises.
+query IIIII
+SELECT query_params('', input := 'loose'),
+       query_params('not a url at all', input := 'loose'),
+       cardinality(query_params('junk', input := 'loose')),
+       query_params('', input := 'loose') IS NULL,
+       query_params(NULL, input := 'loose') IS NULL;
+----
+{}	{}	0	false	true
+
+# The '=' rule guards the NO-'?' case only: past a '?' this is WHATWG form parsing, and a segment
+# without '=' is a key with an empty value — exactly as '?flag' is in a real query. Junk carrying a
+# '?' therefore yields a junk key. Only the first '?' is the delimiter.
+query II
+SELECT query_params('???', 'last', input := 'loose'),
+       query_params('page?', 'last', input := 'loose');
+----
+{??=NULL}	{}
+
+# The axis is bind-time — it selects the result type — so its errors are the same errors.
+statement error
+SELECT query_params('https://s.ru/', 'raw', input := 'loose');
+----
+Binder Error: query_params: unknown query_values 'raw', expected one of 'all', 'first', 'last'
+
+statement error
+SELECT query_params('https://s.ru/', NULL, input := 'loose');
+----
+Binder Error: query_params: query_values must not be NULL, expected one of 'all', 'first', 'last'
+
+statement error
+SELECT query_params(u, m, input := 'loose') FROM (VALUES ('https://x/', 'last')) t(u, m);
+----
+Binder Error: query_params: query_values must be a constant, one of 'all', 'first', 'last'
+
+# Bulk scan across chunk boundaries, mixing every input class: the maps stay well-formed (one entry
+# per key) and no junk row kills the scan.
+statement ok
+CREATE TABLE loose_mixed AS SELECT CASE i % 6
+    WHEN 0 THEN 'junk ' || i
+    WHEN 1 THEN NULL
+    WHEN 2 THEN 'https://e.com/p?a=' || i || '&a=' || i || '#/cart?a=0&b=x'
+    WHEN 3 THEN 'Title ' || i || '?utm_source=qr'
+    WHEN 4 THEN 'https://e.com/p#top'
+    ELSE 'utm_source=' || i END AS u
+FROM range(10000) t(i);
+
+query IIII
+SELECT count(m) AS non_null_maps,
+       sum(cardinality(m)) AS entries,
+       count(*) FILTER (WHERE len(map_keys(m)) <> len(list_distinct(map_keys(m)))) AS duplicate_key_rows,
+       sum(len(m['a'])) FILTER (WHERE u LIKE 'https://e.com/p?%') AS query_values_only
+FROM (SELECT u, query_params(u, 'all', input := 'loose') AS m FROM loose_mixed);
+----
+8333	6667	0	3334
+
+# The connection is still usable after junk input (no invalidation).
+query I
+SELECT 1;
+----
+1

@@ -50,8 +50,8 @@ CREATE TEMP MACRO answers(u, q, key) AS struct_pack(
     query := url_query(u), fragment := url_fragment(u), domain := url_domain(u),
     param := query_param(u, key), param_first := query_param(u, key, 'first'),
     params := query_params(u), params_last := query_params(u, 'last'),
-    loose := query_params_loose(u, query_values := 'first'),
-    from_string := query_params_from_string(q, '|')
+    loose := query_params(u, input := 'loose', query_values := 'first'),
+    from_string := query_params(q, input := 'query', sep := '|')
 );
 
 # The answers have to say something: if an edit of the inputs collapsed a function to all-NULL (or
@@ -69,8 +69,8 @@ FROM (
         count(query_param(u, key, 'first')),
         count(*) FILTER (cardinality(query_params(u)) > 0),
         count(*) FILTER (cardinality(query_params(u, 'last')) > 0),
-        count(*) FILTER (cardinality(query_params_loose(u, query_values := 'first')) > 0),
-        count(*) FILTER (cardinality(query_params_from_string(q, '|')) > 0)
+        count(*) FILTER (cardinality(query_params(u, input := 'loose', query_values := 'first')) > 0),
+        count(*) FILTER (cardinality(query_params(q, input := 'query', sep := '|')) > 0)
     ]) AS answered
     FROM small_groups.inputs
 );

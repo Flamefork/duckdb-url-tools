@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 # Serializing a BOUND plan is the one thing that re-binds a function from arguments the caller never
 # wrote: DuckDB's deserializer re-runs the bind callback on the deserialized children (see
 # FunctionSerializer::Deserialize). An optional argument is identified by its name, so a re-bind that
-# read an argument on another parameter would turn query_params_from_string(qs, query_values := 'last')
-# into a separator of 'last' — a silently wrong answer with no error anywhere. Both bind passes
+# read an argument on another parameter would turn query_params(qs, query_values := 'last', input := 'query')
+# into an input of 'last' — a silently wrong answer with no error anywhere. Both bind passes
 # re-derive the bind data from the arguments, which is why no bind-data Serialize callback is needed;
 # this harness is what holds that up: each argument has to come back on the parameter it was bound to.
 #
@@ -21,29 +21,58 @@ from tempfile import TemporaryDirectory
 # the load-bearing shape: a constant one folds away in any pipeline that optimizes before it
 # serializes, taking the function expression out of the plan with it.
 SETUP = [
-    "CREATE TABLE t AS SELECT 'a=1|a=2|b=3' AS qs, 'https://e.com/p?a=1&a=2&b=3#f' AS u, 'goal://e.com/a?b#c' AS g,"
+    "CREATE TABLE t AS SELECT 'a=1|A=2|b=3' AS qs, 'https://e.com/p?A=1;a=2#/r?b=3;B=4' AS l, 'https://e.com/p?a=1&a=2&b=3#f' AS u, 'goal://e.com/a?b#c' AS g,"
     " 'https://a.xn--e1afmkfd.xn--p1ai/%D0%BF%7e%2f?q=%7e%2f#%7e%2f' AS d;",
 ]
 
 CASES = [
-    # The name is the only thing separating the two same-typed optionals of
-    # query_params_from_string. Lose it and the axis argument becomes the separator.
-    ("named axis, column input", "SELECT query_params_from_string(qs, query_values := 'last') AS m FROM t;"),
-    ("named axis, constant input", "SELECT query_params_from_string('a=1&a=2&b=3', query_values := 'first') AS m;"),
-    # Named out of order, so losing either name puts two arguments on one parameter; the ENUM
-    # separator is also cast to VARCHAR, which has to keep it on its parameter.
+    # The name is the only thing separating the four same-typed optionals of query_params and query_param
+    # (query_values, input, sep, query_keys). Lose it and one becomes another.
+    ("named axis, column input", "SELECT query_params(qs, query_values := 'last', input := 'query') AS m FROM t;"),
     (
-        "both optionals named, reversed, ENUM separator",
-        "SELECT query_params_from_string(qs, query_values := 'first', sep := '|'::ENUM ('|')) AS m FROM t;",
+        "named axis, constant input",
+        "SELECT query_params('a=1&a=2&b=3', query_values := 'first', input := 'query') AS m;",
     ),
-    # The mirror image: an unnamed second argument must stay a separator across the round-trip.
-    ("positional separator", "SELECT query_params_from_string(qs, '|') AS m FROM t;"),
-    ("positional separator and axis", "SELECT query_params_from_string(qs, '|', 'last') AS m FROM t;"),
+    # Named out of order, so losing any name puts two arguments on one parameter; the ENUM separator is
+    # also cast to VARCHAR, which has to keep it on its parameter.
+    (
+        "every optional named, reversed, ENUM separator",
+        "SELECT query_params(qs, query_keys := 'lower_case', sep := '|'::ENUM ('|'), input := 'query',"
+        " query_values := 'first') AS m FROM t;",
+    ),
+    # The mirror image: unnamed arguments must stay on their positions across the round-trip.
+    ("positional input and separator", "SELECT query_params(qs, 'all', 'query', '|') AS m FROM t;"),
+    (
+        "positional input, separator and key case",
+        "SELECT query_params(l, 'last', 'loose', ';', 'lower_case') AS m FROM t;",
+    ),
+    ("named separator alone", "SELECT query_params(l, sep := ';') AS m FROM t;"),
+    ("named key case alone", "SELECT query_params(l, 'all', query_keys := 'lower_case') AS m FROM t;"),
+    ("named input alone", "SELECT query_params(l, input := 'loose') AS m FROM t;"),
+    (
+        "query_param positional options",
+        "SELECT query_param(l, 'B', 'first', 'loose', ';', 'lower_case') AS v FROM t;",
+    ),
+    (
+        "query_param named options, reversed",
+        "SELECT query_param(qs, 'A', query_keys := 'lower_case', sep := '|', input := 'query',"
+        " query_values := 'first') AS v FROM t;",
+    ),
+    ("query_param named separator alone", "SELECT query_param(l, 'a', sep := ';') AS v FROM t;"),
+    # url_components takes the key case after decode, and it selects nothing without a parsed values mode.
+    (
+        "url_components positional key case",
+        "SELECT url_components(l, 'all', [], 'whatwg', 'lower_case') AS c FROM t;",
+    ),
+    (
+        "url_components named key case before the axis",
+        "SELECT url_components(l, query_keys := 'lower_case', query_values := 'last') AS c FROM t;",
+    ),
     # The axis selects the return type on these too, so a misbind changes the plan's types.
     ("url_components named axis", "SELECT url_components(u, query_values := 'all') AS c FROM t;"),
     ("url_components default", "SELECT url_components(u) AS c FROM t;"),
     ("query_params named axis", "SELECT query_params(u, query_values := 'last') AS m FROM t;"),
-    ("query_params_loose named axis", "SELECT query_params_loose(u, query_values := 'last') AS m FROM t;"),
+    ("query_params loose named axis", "SELECT query_params(u, query_values := 'last', input := 'loose') AS m FROM t;"),
     ("query_param named axis", "SELECT query_param(u, 'a', query_values := 'first') AS v FROM t;"),
     # The scheme list sits after the axis on url_components and is the only optional of the tail
     # accessors; lost on re-bind, the goal's tail would be cut back into path, query and fragment.
@@ -86,7 +115,7 @@ CASES = [
     # An argument of another type is cast to VARCHAR by DuckDB; the cast has to stay on the axis.
     (
         "named ENUM axis",
-        "SELECT query_params_from_string(qs, query_values := 'last'::ENUM ('last')) AS m FROM t;",
+        "SELECT query_params(qs, query_values := 'last'::ENUM ('last'), input := 'query'::ENUM ('query')) AS m FROM t;",
     ),
 ]
 

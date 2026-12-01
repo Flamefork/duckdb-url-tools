@@ -6,7 +6,7 @@ require url_tools
 
 # When every argument is constant, DuckDB's executor runs the function on one row and makes the
 # result a constant vector standing for the whole chunk; the functions that write their result vector
-# by hand (url_components, query_params, query_params_from_string, query_params_loose) must write that
+# by hand (url_components, query_params with each input) must write that
 # one row as the answer. Constant folding hides half of it — it always evaluates one row — so the
 # executor's own path is exercised here with the rewriter turned off, over a chunk of many rows.
 statement ok
@@ -19,12 +19,12 @@ SELECT DISTINCT query_params('https://x/?a=1&a=2&b=3', 'last') FROM range(3000);
 {a=2, b=3}
 
 query I
-SELECT DISTINCT query_params_from_string('a=1|a=2|b=3', '|', 'all') FROM range(3000);
+SELECT DISTINCT query_params('a=1|a=2|b=3', 'all', input := 'query', sep := '|') FROM range(3000);
 ----
 {a=[1, 2], b=[3]}
 
 query I
-SELECT DISTINCT query_params_loose('https://x/?a=1#/p?a=2&b=3', 'all') FROM range(3000);
+SELECT DISTINCT query_params('https://x/?a=1#/p?a=2&b=3', 'all', input := 'loose') FROM range(3000);
 ----
 {a=[1], b=[3]}
 
@@ -53,8 +53,8 @@ RESET disabled_optimizers;
 # file.
 query IIIII
 SELECT query_params('https://x/?a=1&a=2&b=3', 'last'),
-       query_params_from_string('a=1|a=2|b=3', '|', 'all'),
-       query_params_loose('https://x/?a=1#/p?a=2&b=3', 'all'),
+       query_params('a=1|a=2|b=3', 'all', input := 'query', sep := '|'),
+       query_params('https://x/?a=1#/p?a=2&b=3', 'all', input := 'loose'),
        (url_components('https://sub.x.co:8443/p?a=1&a=2#f', 'all')).query_params,
        url_components(NULL) IS NULL;
 ----

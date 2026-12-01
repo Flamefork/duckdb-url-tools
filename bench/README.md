@@ -99,16 +99,25 @@ missing cell means that stack has no comparable form.
 | `components` | `url_components(url)` | — | — |
 | `query`, `fragment` | `url_query(url)`, `url_fragment(url)` | — | — |
 | `normalize`, `origin` | `url_normalize(url)`, `url_origin(url)` | — | — |
-| `utm_loose` | `query_params_loose(url, 'last')` | — | `map_concat(...)` over two `regexp_extract`/`str_split` passes |
-| `params_from_string` | `query_params_from_string(qs, '&', 'last')` | — | `map_from_entries(...)` over `str_split` |
+| `utm_loose` | `query_params(url, 'last', 'loose')` | — | `map_concat(...)` over two `regexp_extract`/`str_split` passes |
+| `params_from_string` | `query_params(qs, 'last', 'query')` | — | `map_from_entries(...)` over `str_split` |
 
-`utm_loose` is the operation the sole consumer hand-rolled before `query_params_loose`
+`utm_loose` is the operation the sole consumer hand-rolled before the loose input
 existed (rick/data's `utm_params_json` macro): find the fragment, shape its
 pseudo-query, take the query tail — the same string walked three times. The
 `native` spelling mirrors the loose *contract* — the fragment rule (a `=` before
 the fragment's first `?` means the fragment *is* a query string, otherwise the
-tail after that first `?`) and the key ending at the first `=` included — so both
-sides compute one answer; only the number of passes differs.
+tail after that first `?`), the opaque-path rule (a non-special scheme without a
+following `/` is read by the string's shape) and the key ending at the first `=`
+included — so both sides compute one answer; only the number of passes differs.
+
+A url_tools build of a commit from before an operation's spelling existed times
+the operation's `url_tools_before` spelling instead (`bench/config.py`), so the
+comparison with that commit stays a comparison of one work: `utm_loose` and
+`params_from_string` were `query_params_loose` and `query_params_from_string`
+up to commit `d2aac05`. The runner checks each build's `query_params` signature
+in `duckdb_functions()` once. The presence of the `input` parameter selects the
+SQL for both operations.
 
 Contract differences that stay in (the correctness gate pins agreement on
 curated rows where the contracts overlap exactly):
@@ -132,7 +141,7 @@ curated rows where the contracts overlap exactly):
   decided by two `string_view` scans either way. The **gate** rows do carry the
   fragment shapes (SPA route, OAuth-style fragment, a fragment key the query
   overrides): timing them is pointless, but agreeing on them is not — that branch
-  is the reason `query_params_loose` exists.
+  is the reason the loose input exists.
 - Every gate URL carries `utm_source` in its **query**: the regex emulations
   cannot tell a query from a fragment, so a URL carrying it only in the fragment
   would make `query_param` disagree about the NULL-vs-`''` difference above

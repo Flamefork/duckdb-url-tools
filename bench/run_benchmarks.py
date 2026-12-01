@@ -13,6 +13,7 @@ from config import DEFAULT_SIZES
 from config import DEFAULT_THREADS
 from config import GATE_QUERY_STRINGS
 from config import GATE_URLS
+from config import LOOSE_ONLY_GATE_URLS
 from config import OPERATIONS
 from config import OperationSpec
 from config import RESULTS_DIR
@@ -78,11 +79,36 @@ def connect(target_label: str, builds: dict[str, Path]) -> duckdb.DuckDBPyConnec
     return con
 
 
-def operation_targets(spec: OperationSpec, builds: dict[str, Path]) -> dict[str, str]:
+def builds_before_input(builds: dict[str, Path]) -> set[str]:
+    older = set()
+    for label in builds:
+        with connect(label, builds) as con:
+            has_input = con.execute("""
+                SELECT bool_or(list_contains(parameters, 'input'))
+                FROM duckdb_functions()
+                WHERE function_name = 'query_params' AND function_type = 'scalar'
+                """).fetchone()[0]
+        if has_input is None:
+            raise RuntimeError(f"{label} has no query_params signature")
+        if not has_input:
+            print(f"{label} predates the input parameter; using its original query functions")
+            older.add(label)
+    return older
+
+
+def operation_targets(spec: OperationSpec, builds: dict[str, Path], older_builds: set[str]) -> dict[str, str]:
     targets = dict(spec["targets"])
     if "url_tools" in targets:
-        targets |= {label: targets["url_tools"] for label in builds if label != "url_tools"}
+        for label in builds:
+            if label in older_builds and "url_tools_before" in spec:
+                targets[label] = spec["url_tools_before"]
+            else:
+                targets[label] = spec["targets"]["url_tools"]
     return targets
+
+
+def operation_sql(expr: str) -> str:
+    return f"SELECT {expr} AS r FROM _bench_in"
 
 
 def normalize_gate_value(value: object, result_type: str) -> object:
@@ -114,11 +140,13 @@ def run_gate(
         if len(targets) < 2:
             continue
         gate_values = GATE_URLS if spec["input"] == "urls" else GATE_QUERY_STRINGS
+        if operation == "utm_loose":
+            gate_values = gate_values + LOOSE_ONLY_GATE_URLS
         outputs = {}
         for label, expr in targets.items():
             con = connect(label, builds)
             con.execute(gate_rows_sql(spec["column"], gate_values))
-            result = con.execute(f"SELECT {expr} FROM _bench_in")
+            result = con.execute(operation_sql(expr))
             result_type = str(result.description[0][1])
             outputs[label] = [normalize_gate_value(value, result_type) for (value,) in result.fetchall()]
             con.close()
@@ -158,7 +186,7 @@ def run_case(
         con = connect(target_label, builds)
         con.execute(f"SET threads = {threads}")
         con.execute(input_sql)
-        timed_sql = f"CREATE OR REPLACE TEMP TABLE _bench_out AS SELECT {expr} AS r FROM _bench_in"
+        timed_sql = "CREATE OR REPLACE TEMP TABLE _bench_out AS " + operation_sql(expr)
         con.execute(timed_sql)  # warmup, not recorded
         target_runs.append((target_label, con, timed_sql, []))
     turns = deque(target_runs)
@@ -252,14 +280,19 @@ def main() -> None:
 
     builds = url_tools_builds(args.target)
     skipped = {"netquack"} if args.skip_netquack else set()
+    bootstrap_extensions({label for spec in operations.values() for label in spec["targets"]} - skipped)
+    older_builds = (
+        builds_before_input(builds) if any("url_tools_before" in spec for spec in operations.values()) else set()
+    )
     plan = {
-        operation: {label: expr for label, expr in operation_targets(spec, builds).items() if label not in skipped}
+        operation: {
+            label: expr for label, expr in operation_targets(spec, builds, older_builds).items() if label not in skipped
+        }
         for operation, spec in operations.items()
     }
     target_labels = {label for targets in plan.values() for label in targets}
 
     ensure_data({spec["input"] for spec in operations.values()}, sizes)
-    bootstrap_extensions({stack_of(label) for label in target_labels})
     run_gate(operations, plan, target_labels, builds)
 
     results = []

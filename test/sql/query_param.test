@@ -69,7 +69,7 @@ WHERE query_param(u, k, 'first') IS DISTINCT FROM query_params(u, 'first')[k]
 statement error
 SELECT query_param('https://x/?a=1', 'a', 'all');
 ----
-Binder Error: query_param: query_values 'all' has no scalar result, use query_params(url, 'all')
+Binder Error: query_param: query_values 'all' has no scalar result, use query_params(text, 'all')
 
 # The axis is bind-time even though the result type does not depend on it: an unknown mode is a
 # caller bug, and a caller bug is not worth a scan.

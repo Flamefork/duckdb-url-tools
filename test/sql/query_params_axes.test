@@ -1,0 +1,375 @@
+# name: test/sql/query_params_axes.test
+# description: the input, sep and query_keys axes of query_params, query_param and url_components
+# group: [sql]
+
+require url_tools
+
+# The input axis says where in the text the parameters are: 'url' (the default) reads the query of a
+# URL, 'query' takes the whole text as a query string, 'loose' reads marketing strings. The separator
+# is independent of it and splits pairs wherever the function reads a query string.
+query IIII
+SELECT query_params('https://x/?a=1;b=2', sep := ';'),
+       query_params('a=1|b=2', input := 'query', sep := '|', query_values := 'last'),
+       query_params('?a=1', input := 'query', query_values := 'last'),
+       query_params('a=1', query_values := 'last');
+----
+{a=[1], b=[2]}	{a=1, b=2}	{a=1}	{}
+
+# Under 'loose' the separator splits the fragment's pseudo-query as well as the query. On a URL it is
+# looked for in the query as WHATWG serializes it, so a separator the parser percent-encodes (a space)
+# matches nothing there.
+query II
+SELECT query_params('https://x/?a=1#/p?b=2;c=3', input := 'loose', sep := ';', query_values := 'last'),
+       query_params('https://x/?a=1 b=2', sep := ' ');
+----
+{b=2, c=3, a=1}	{a=['1 b=2']}
+
+# Read as a query string or as text by its shape, the separator is looked for in the text itself.
+query II
+SELECT query_params('a=1 b=2', 'last', 'query', ' '),
+       query_params('title?a=1 b=2', 'last', 'loose', ' ');
+----
+{a=1, b=2}	{a=1, b=2}
+
+# The source strips one query delimiter. A second '?' is part of the key with either separator.
+foreach sep & ;
+
+query III
+SELECT query_params('https://x/??a=1${sep}b=2', 'last', 'url', '${sep}'),
+       query_params('??a=1${sep}b=2', 'last', 'query', '${sep}'),
+       query_params('mailto:a@b??subject=x${sep}b=2', 'last', 'loose', '${sep}');
+----
+{?a=1, b=2}	{?a=1, b=2}	{?subject=x, b=2}
+
+query III
+SELECT query_param('https://x/??a=1${sep}b=2', '?a', 'first', 'url', '${sep}'),
+       query_param('??a=1${sep}b=2', '?a', 'first', 'query', '${sep}'),
+       query_param('mailto:a@b??subject=x${sep}b=2', '?subject', 'first', 'loose', '${sep}');
+----
+1	1	x
+
+endloop
+
+# query_keys 'lower_case' lower-cases the ASCII letters of every key after it is decoded and repaired,
+# and the case variants of a key merge into one key at the first one's place, their values in the
+# order they came. query_values then takes the first, the last or all of the merged run. Non-ASCII
+# letters keep their case.
+query IIII
+SELECT query_params('https://x/?UTM_Source=a&utm_source=b&Utm_Medium=c', query_keys := 'lower_case'),
+       query_params('https://x/?UTM_Source=a&utm_source=b', query_values := 'first', query_keys := 'lower_case'),
+       query_params('https://x/?%C3%84=1&%C3%A4=2', query_values := 'last', query_keys := 'lower_case'),
+       query_params('https://x/?UTM_SOURCE=q#utm_source=f', input := 'loose', query_keys := 'lower_case');
+----
+{utm_source=[a, b], utm_medium=[c]}	{utm_source=a}	{Ä=1, ä=2}	{utm_source=[q]}
+
+# Positional arguments follow the signature: query_values, input, sep, query_keys.
+query I
+SELECT query_params('https://x/?a=1', 'last', 'query', ';', 'lower_case');
+----
+{'https://x/?a'=1}
+
+query IIII
+SELECT query_param('https://x/?UTM_Source=a&utm_source=b', 'Utm_Source', query_keys := 'lower_case'),
+       query_param('https://x/?UTM_Source=a', 'utm_source'),
+       query_param('a=1;b=2', 'b', input := 'query', sep := ';'),
+       query_param('#/p?a=1', 'a', input := 'loose');
+----
+b	NULL	2	1
+
+query I
+SELECT url_components('https://x/?A=1&a=2', 'last', query_keys := 'lower_case').query_params;
+----
+{a=2}
+
+# Every input, by position and by name, with the default separator and with a custom one.
+# Read as a query string, the junk is one valueless key. The URL and loose readings return an empty map.
+foreach input url query loose
+
+query IIIII
+SELECT id,
+       query_params(text, 'all', '${input}') IS NOT DISTINCT FROM expected,
+       query_params(text, 'all', '${input}', '|') IS NOT DISTINCT FROM expected,
+       query_params(text, input := '${input}') IS NOT DISTINCT FROM expected,
+       query_params(text, input := '${input}', sep := '|') IS NOT DISTINCT FROM expected
+FROM (VALUES
+    (1, NULL, NULL),
+    (2, '', MAP {}),
+    (3, '%zz junk%', CASE WHEN '${input}' = 'query' THEN MAP {'%zz junk%': [NULL::VARCHAR]} ELSE MAP {} END)
+) t(id, text, expected)
+ORDER BY id;
+----
+1	true	true	true	true
+2	true	true	true	true
+3	true	true	true	true
+
+query IIIII
+SELECT id,
+       query_param(text, 'a', 'last', '${input}'),
+       query_param(text, 'a', 'last', '${input}', '|'),
+       query_param(text, 'a', input := '${input}'),
+       query_param(text, 'a', input := '${input}', sep := '|')
+FROM (VALUES (1, NULL), (2, ''), (3, '%zz junk%')) t(id, text)
+ORDER BY id;
+----
+1	NULL	NULL	NULL	NULL
+2	NULL	NULL	NULL	NULL
+3	NULL	NULL	NULL	NULL
+
+endloop
+
+# The same texts under each input: a URL, a query string, a URL with an opaque path, an SPA fragment.
+query IIII
+SELECT query_params('https://x/?a=1|b=2', 'last', 'url', '|'),
+       query_params('https://x/?a=1|b=2', 'last', 'query', '|'),
+       query_params('https://x/?a=1|b=2', 'last', 'loose', '|'),
+       query_params('https://x/?a=1|b=2', 'last', 'url');
+----
+{a=1, b=2}	{'https://x/?a'=1, b=2}	{a=1, b=2}	{a='1|b=2'}
+
+query III
+SELECT query_param('a=1&b=2', 'b', input := 'url'),
+       query_param('a=1&b=2', 'b', input := 'query'),
+       query_param('a=1&b=2', 'b', input := 'loose');
+----
+NULL	2	2
+
+query III
+SELECT query_param('https://x/#/p?a=1|b=2', 'b', 'last', 'url', '|'),
+       query_param('https://x/#/p?a=1|b=2', 'b', 'last', 'query', '|'),
+       query_param('https://x/#/p?a=1|b=2', 'b', 'last', 'loose', '|');
+----
+NULL	2	2
+
+# A column whose rows take different shapes, read under each input: each row is read on its own.
+statement ok
+CREATE TABLE mixed AS SELECT * FROM (VALUES
+    (1, 'https://x/?a=1&b=2'),
+    (2, 'a=3&b=4'),
+    (3, 'a:b=5&a=6'),
+    (4, 'https://x/#/p?a=7'),
+    (5, NULL),
+    (6, ''),
+    (7, 'not a url')
+) t(i, u);
+
+query IIIIII
+SELECT i,
+       query_params(u, 'last'),
+       query_params(u, 'last', 'query'),
+       query_params(u, 'last', 'loose'),
+       query_param(u, 'a', input := 'loose'),
+       query_param(u, 'a', input := 'query')
+FROM mixed ORDER BY i;
+----
+1	{a=1, b=2}	{'https://x/?a'=1, b=2}	{a=1, b=2}	1	NULL
+2	{}	{a=3, b=4}	{a=3, b=4}	3	3
+3	{}	{'a:b'=5, a=6}	{'a:b'=5, a=6}	6	6
+4	{}	{'https://x/#/p?a'=7}	{a=7}	7	NULL
+5	NULL	NULL	NULL	NULL	NULL
+6	{}	{}	{}	NULL	NULL
+7	{}	{not a url=NULL}	{}	NULL	NULL
+
+# query_keys under every values mode it allows, on each function; the map's key and query_param's
+# lookup are the same lower-cased form. 'exact', the default, keeps the variants apart.
+query IIII
+SELECT query_params('https://x/?Aa=1&aA=2&AA=3&b=4', 'first', query_keys := 'lower_case'),
+       query_params('https://x/?Aa=1&aA=2&AA=3&b=4', 'last', query_keys := 'lower_case'),
+       query_params('https://x/?Aa=1&aA=2&AA=3&b=4', 'all', query_keys := 'lower_case'),
+       query_params('https://x/?Aa=1&aA=2&AA=3&b=4', 'last', query_keys := 'exact');
+----
+{aa=1, b=4}	{aa=3, b=4}	{aa=[1, 2, 3], b=[4]}	{Aa=1, aA=2, AA=3, b=4}
+
+query IIII
+SELECT query_param('https://x/?Aa=1&aA=2&AA=3', 'AA', 'first', query_keys := 'lower_case'),
+       query_param('https://x/?Aa=1&aA=2&AA=3', 'aa', 'last', query_keys := 'lower_case'),
+       query_param('https://x/?Aa=1&aA=2&AA=3', 'AA', 'first'),
+       query_param('https://x/?Aa=1&aA=2&AA=3', 'aa', query_keys := 'exact');
+----
+1	3	3	NULL
+
+query III
+SELECT url_components('https://x/?Aa=1&aA=2&AA=3', 'first', query_keys := 'lower_case').query_params,
+       url_components('https://x/?Aa=1&aA=2&AA=3', 'last', query_keys := 'lower_case').query_params,
+       url_components('https://x/?Aa=1&aA=2&AA=3', 'all', query_keys := 'lower_case').query_params;
+----
+{aa=1}	{aa=3}	{aa=[1, 2, 3]}
+
+# With 'loose' the query overrides the fragment by the lower-cased key, and query_param answers the
+# query's value when the query carries the key in any case, the fragment's otherwise.
+query IIII
+SELECT query_params('https://x/?Utm_Source=q1&UTM_SOURCE=q2#/p?utm_source=f&UTM_Medium=m', 'all', 'loose',
+                    query_keys := 'lower_case'),
+       query_params('https://x/?Utm_Source=q#utm_source=f', 'all', 'loose'),
+       query_param('https://x/?Utm_Source=q#utm_source=f', 'UTM_SOURCE', 'first', 'loose', query_keys := 'lower_case'),
+       query_param('https://x/?b=q#/p?UTM_Source=f', 'utm_source', 'first', 'loose', query_keys := 'lower_case');
+----
+{utm_source=[q1, q2], utm_medium=[m]}	{utm_source=[f], Utm_Source=[q]}	q	f
+
+# Under 'loose' query_param follows the map: a key the query carries hides the fragment's, even with
+# an empty value.
+query I
+SELECT count(*) FROM (VALUES
+    ('https://x/?a=1#a=2', 'a'),
+    ('https://x/?a=#a=2', 'a'),
+    ('https://x/?b=1#/p?a=2&a=3', 'a'),
+    ('https://x/?A=1#a=2', 'a'),
+    ('a:b=1&c=2', 'c'),
+    ('junk', 'a'),
+    (NULL, 'a')
+) t(u, k)
+WHERE query_param(u, k, 'first', 'loose') IS DISTINCT FROM query_params(u, 'first', 'loose')[k]
+   OR query_param(u, k, 'last', 'loose') IS DISTINCT FROM query_params(u, 'last', 'loose')[k]
+   OR query_param(u, k, 'last', 'loose', query_keys := 'lower_case')
+          IS DISTINCT FROM query_params(u, 'last', 'loose', query_keys := 'lower_case')[lower(k)];
+----
+0
+
+# A first match with an empty value stops the search, even if a later query value or the fragment has one.
+query II
+SELECT query_param('https://x/?a;a=2#a=3', 'a', 'first', 'loose', ';'),
+       query_param('https://x/?a;a=2#a=3', 'a', 'last', 'loose', ';');
+----
+NULL	2
+
+# Bind: the input and query_keys axes are constants the binder checks, as the values axis is. An ENUM
+# is cast; an unknown value, a column and a NULL are caller bugs, loud at bind on every function.
+query III
+SELECT query_params('a=1', 'last', 'query'::ENUM ('query')),
+       query_param('A=1', 'a', input := 'query', query_keys := 'lower_case'::ENUM ('lower_case')),
+       url_components('https://x/?A=1', 'last', query_keys := 'lower_case'::ENUM ('lower_case')).query_params;
+----
+{a=1}	1	{a=1}
+
+statement error
+SELECT query_params('https://x/?a=1', input := 'strict');
+----
+Binder Error: query_params: unknown input 'strict', expected one of 'url', 'query', 'loose'
+
+statement error
+SELECT query_param('https://x/?a=1', 'a', 'last', 'strict');
+----
+Binder Error: query_param: unknown input 'strict', expected one of 'url', 'query', 'loose'
+
+statement error
+SELECT query_params(u, input := i) FROM (VALUES ('a=1', 'query')) t(u, i);
+----
+Binder Error: query_params: input must be a constant, one of 'url', 'query', 'loose'
+
+statement error
+SELECT query_param(u, 'a', input := i) FROM (VALUES ('a=1', 'query')) t(u, i);
+----
+Binder Error: query_param: input must be a constant, one of 'url', 'query', 'loose'
+
+statement error
+SELECT query_params('a=1', input := NULL);
+----
+Binder Error: query_params: input must not be NULL, expected one of 'url', 'query', 'loose'
+
+statement error
+SELECT query_param('a=1', 'a', 'last', NULL);
+----
+Binder Error: query_param: input must not be NULL, expected one of 'url', 'query', 'loose'
+
+statement error
+SELECT query_params('https://x/?a=1', query_keys := 'upper_case');
+----
+Binder Error: query_params: unknown query_keys 'upper_case', expected one of 'exact', 'lower_case'
+
+statement error
+SELECT query_param('https://x/?a=1', 'a', 'last', 'url', '&', 'LOWER_CASE');
+----
+Binder Error: query_param: unknown query_keys 'LOWER_CASE', expected one of 'exact', 'lower_case'
+
+statement error
+SELECT url_components('https://x/?a=1', 'last', query_keys := 'none');
+----
+Binder Error: url_components: unknown query_keys 'none', expected one of 'exact', 'lower_case'
+
+statement error
+SELECT query_params(u, query_keys := k) FROM (VALUES ('a=1', 'exact')) t(u, k);
+----
+Binder Error: query_params: query_keys must be a constant, one of 'exact', 'lower_case'
+
+statement error
+SELECT query_param(u, 'a', query_keys := k) FROM (VALUES ('a=1', 'exact')) t(u, k);
+----
+Binder Error: query_param: query_keys must be a constant, one of 'exact', 'lower_case'
+
+statement error
+SELECT url_components(u, 'last', query_keys := k) FROM (VALUES ('https://x/', 'exact')) t(u, k);
+----
+Binder Error: url_components: query_keys must be a constant, one of 'exact', 'lower_case'
+
+statement error
+SELECT query_params('a=1', query_keys := NULL);
+----
+Binder Error: query_params: query_keys must not be NULL, expected one of 'exact', 'lower_case'
+
+statement error
+SELECT query_param('a=1', 'a', query_keys := NULL);
+----
+Binder Error: query_param: query_keys must not be NULL, expected one of 'exact', 'lower_case'
+
+statement error
+SELECT url_components('https://x/', 'last', query_keys := NULL);
+----
+Binder Error: url_components: query_keys must not be NULL, expected one of 'exact', 'lower_case'
+
+# The separator's errors, now on both parameter functions and under every input.
+statement error
+SELECT query_param('a=1', 'a', sep := '');
+----
+Binder Error: query_param: sep must not be empty
+
+statement error
+SELECT query_param('a=1', 'a', 'last', 'query', NULL);
+----
+Binder Error: query_param: sep must not be NULL, expected a non-empty string
+
+statement error
+SELECT query_param(u, 'a', sep := s) FROM (VALUES ('a=1', '&')) t(u, s);
+----
+Binder Error: query_param: sep must be a constant, a non-empty string
+
+statement error
+SELECT query_params('https://x/?a=1', sep := '');
+----
+Binder Error: query_params: sep must not be empty
+
+statement error
+SELECT query_params('a=1', 'all', 'loose', NULL);
+----
+Binder Error: query_params: sep must not be NULL, expected a non-empty string
+
+# url_components' 'raw' collects no parameters, so a key case has nothing to apply to — by default as
+# much as when named.
+statement error
+SELECT url_components('https://x/?A=1', query_keys := 'lower_case');
+----
+Binder Error: url_components: query_keys 'lower_case' applies to collected parameters, use query_values 'first', 'last' or 'all'
+
+statement error
+SELECT url_components('https://x/?A=1', 'raw', [], 'whatwg', 'lower_case');
+----
+Binder Error: url_components: query_keys 'lower_case' applies to collected parameters, use query_values 'first', 'last' or 'all'
+
+query I
+SELECT url_components('https://x/?A=1', 'raw', query_keys := 'exact').query;
+----
+A=1
+
+statement error
+SELECT query_param('https://x/?a=1', 'a', 'all', query_keys := 'lower_case');
+----
+Binder Error: query_param: query_values 'all' has no scalar result, use query_params(text, 'all')
+
+# The three entry points the axes replaced are gone.
+statement error
+SELECT query_params_loose('https://x/?a=1');
+----
+Catalog Error: Scalar Function with name query_params_loose does not exist!
+
+statement error
+SELECT query_params_from_string('a=1');
+----
+Catalog Error: Scalar Function with name query_params_from_string does not exist!

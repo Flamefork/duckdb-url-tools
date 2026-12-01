@@ -92,51 +92,51 @@ query III
 SELECT query_params('https://x/?a=1&a=2', query_values := 'last') = query_params('https://x/?a=1&a=2', 'last'),
        query_param('https://x/?a=1&a=2', 'a', query_values := 'first')
      = query_param('https://x/?a=1&a=2', 'a', 'first'),
-       query_params_loose('https://x/?a=1#b=2', query_values := 'last')
-     = query_params_loose('https://x/?a=1#b=2', 'last');
+       query_params('https://x/?a=1#b=2', query_values := 'last', input := 'loose')
+     = query_params('https://x/?a=1#b=2', 'last', 'loose');
 ----
 true	true	true
 
-# Two same-typed optionals: the name is the only thing that can tell them apart. Naming both, in
-# order, is the unambiguous spelling.
-query I
-SELECT query_params_from_string('k=v1|k2=v2', sep := '|', query_values := 'first');
-----
-{k=v1, k2=v2}
-
-# The tricky one: naming the SECOND optional without supplying the first. Position cannot
-# disambiguate (both optionals are VARCHAR), so the name must — `sep` stays at its default '&'.
+# Four same-typed optionals follow the text: query_values, input, sep, query_keys. Naming them in any
+# order is the unambiguous spelling, and each lands where its name says.
 query II
-SELECT query_params_from_string('a=1&b=2&a=3', query_values := 'last'),
-       typeof(query_params_from_string('a=1', query_values := 'all'));
+SELECT query_params('K=v1|k=v2', query_keys := 'lower_case', sep := '|', input := 'query', query_values := 'first'),
+       query_param('K=v1|k=v2', 'k', query_keys := 'lower_case', sep := '|', input := 'query', query_values := 'first');
 ----
-{a=3, b=2}	MAP(VARCHAR, VARCHAR[])
+{k=v1}	v1
 
-# And its mirror image: an UNNAMED second argument is still a separator, never the axis. If this
-# ever flipped, query_params_from_string(qs, '|') would silently parse on '&' instead.
-query II
-SELECT query_params_from_string('k=v1|k2=v2', '|'),
-       query_params_from_string('a=1&b=2', 'last');
+# Naming a LATER optional without supplying the earlier ones: position cannot disambiguate (all of
+# them are VARCHAR), so the name must — the ones in front stay at their defaults ('all', 'url').
+query III
+SELECT query_params('https://x/?a=1;b=2;a=3', sep := ';'),
+       query_param('https://x/?A=1&a=2', 'a', query_keys := 'lower_case'),
+       typeof(query_params('a=1', input := 'query'));
 ----
-{k=[v1], k2=[v2]}	{a=['1&b=2']}
+{a=[1, 3], b=[2]}	2	MAP(VARCHAR, VARCHAR[])
+
+# And its mirror image: unnamed arguments fill the optionals in signature order, so a positional
+# call written before the input, sep and query_keys axes keeps its meaning — the second argument of
+# query_params is still the values axis, never the input or the separator.
+query IIII
+SELECT query_params('a=1&b=2', 'last'),
+       query_params('a=1&b=2', 'last', 'query'),
+       query_params('a=1|b=2', 'last', 'query', '|'),
+       query_param('A=1|a=2', 'a', 'first', 'query', '|', 'lower_case');
+----
+{}	{a=1, b=2}	{a=1, b=2}	1
 
 # Once an optional is named, the ones after it have to be named too: DuckDB rejects a positional
 # argument after a named one for every function.
 statement error
-SELECT query_params_from_string('a=1', sep := '|', '&');
+SELECT query_params('a=1', input := 'query', '|');
 ----
-Binder Error: Positional argument ''&'' cannot follow named arguments in function call.
+Binder Error: Positional argument ''|'' cannot follow named arguments in function call.
 
 # The same argument given by position and by name is a caller bug, not a silent overwrite.
 statement error
-SELECT query_params_from_string('a=1', '|', sep := '&');
+SELECT query_params('a=1', 'all', 'query', '|', sep := '&');
 ----
 Binder Error: Named argument ''&'' cannot be used for parameter "sep" because it has already been provided as a positional argument
-
-statement error
-SELECT query_params_from_string('a=1', typo := '|');
-----
-Binder Error: No function matches the given name and argument types 'query_params_from_string(STRING_LITERAL, "typo" := STRING_LITERAL)'
 
 statement error
 SELECT query_params('https://x/', typo := 'all');
@@ -148,15 +148,9 @@ SELECT query_param('https://x/?a=1', 'a', typo := 'first');
 ----
 Binder Error: No function matches the given name and argument types 'query_param(STRING_LITERAL, STRING_LITERAL, "typo" := STRING_LITERAL)'
 
-statement error
-SELECT query_params_loose('https://x/?a=1', typo := 'all');
-----
-Binder Error: No function matches the given name and argument types 'query_params_loose(STRING_LITERAL, "typo" := STRING_LITERAL)'
-
-# A prepared statement (bound once, executed later) must not re-read the axis constant as a
-# separator.
+# A prepared statement (bound once, executed later) must not re-read one optional as another.
 statement ok
-PREPARE named_sep AS SELECT query_params_from_string($1, query_values := 'last');
+PREPARE named_sep AS SELECT query_params($1, query_values := 'last', input := 'query');
 
 query I
 EXECUTE named_sep('a=1&b=2&a=3');
@@ -166,7 +160,7 @@ EXECUTE named_sep('a=1&b=2&a=3');
 # A placeholder separator defers the bind like a placeholder axis: each EXECUTE binds the separator
 # from the actual value, and an empty one fails there.
 statement ok
-PREPARE placeholder_sep AS SELECT query_params_from_string($1, sep := $2, query_values := 'last');
+PREPARE placeholder_sep AS SELECT query_params($1, input := 'query', sep := $2, query_values := 'last');
 
 query I
 EXECUTE placeholder_sep('a=1|b=2', '|');
@@ -176,4 +170,18 @@ EXECUTE placeholder_sep('a=1|b=2', '|');
 statement error
 EXECUTE placeholder_sep('a=1', '');
 ----
-Binder Error: query_params_from_string: sep must not be empty
+Binder Error: query_params: sep must not be empty
+
+# The same for the input and key-case axes: a placeholder is bound at EXECUTE, a bad value fails there.
+statement ok
+PREPARE placeholder_input AS SELECT query_params($1, query_values := 'last', input := $2, query_keys := $3);
+
+query I
+EXECUTE placeholder_input('A=1&a=2', 'query', 'lower_case');
+----
+{a=2}
+
+statement error
+EXECUTE placeholder_input('a=1', 'strict', 'exact');
+----
+Binder Error: query_params: unknown input 'strict', expected one of 'url', 'query', 'loose'

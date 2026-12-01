@@ -104,12 +104,12 @@ WHERE url_scheme(u) IS DISTINCT FROM (url_components(u)).scheme
 ----
 0
 
-# The raw query is exactly what the param functions parse: url_query feeds query_params_from_string
+# The raw query is exactly what the param functions parse: url_query feeds query_params(…, input := 'query')
 # back into query_params (law 5).
 query II
-SELECT query_params_from_string(url_query('https://x.ru/?a=1&b=%20&a=2'), '&', 'all')
+SELECT query_params(url_query('https://x.ru/?a=1&b=%20&a=2'), 'all', input := 'query')
      = query_params('https://x.ru/?a=1&b=%20&a=2', 'all'),
-       query_params_from_string(url_query('/rel?plus=a+b'), '&', 'last')
+       query_params(url_query('/rel?plus=a+b'), 'last', input := 'query')
      = query_params('/rel?plus=a+b', 'last');
 ----
 true	true

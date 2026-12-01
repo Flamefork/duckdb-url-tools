@@ -62,13 +62,13 @@ uv run make plan_release
 ```
 
 An optional argument is identified by its **name**
-(`query_params_from_string(qs, query_values := 'last')` is not
-`query_params_from_string(qs, 'last')` — the first names the axis, the second
-gives a separator). Serializing a **bound** plan is the one thing that re-binds a
+(`query_params(qs, input := 'query')` is not `query_params(qs, 'query')` — the
+first names the input axis, the second gives a `query_values` mode). Serializing a **bound** plan is the one thing that re-binds a
 function from arguments no caller wrote: DuckDB's deserializer re-runs both bind
 passes on the deserialized call. If the re-bind read an argument on another
-parameter than the first bind did, that call would come back as a separator of
-`'last'` — a silently wrong answer with no error anywhere.
+parameter than the first bind did, a call naming only a later optional would come
+back with its value on an earlier one — a silently wrong answer, or a bind error
+nobody's query ever had.
 
 The bind data needs no serialization of its own because both passes re-derive it
 from the arguments. This harness is what holds that up: named, reordered, left at

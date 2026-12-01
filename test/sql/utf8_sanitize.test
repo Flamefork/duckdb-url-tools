@@ -16,7 +16,7 @@ require json
 # Every byte 0x80..0xFF standing alone is ill-formed and collapses to exactly one U+FFFD
 # (EF BF BD). A single result row means all 128 bytes agree; a future divergence splits the group.
 query IIII
-SELECT hex(CAST(query_params_from_string('a=%' || printf('%02X', b), query_values := 'last') AS JSON)::VARCHAR),
+SELECT hex(CAST(query_params('a=%' || printf('%02X', b), input := 'query', query_values := 'last') AS JSON)::VARCHAR),
        count(*), min(b), max(b)
 FROM range(128, 256) t(b)
 GROUP BY 1
@@ -75,8 +75,8 @@ WITH cases(id, label, encoded) AS (VALUES
     (43, 'empty', '')
 )
 SELECT label,
-       hex(CAST(query_params_from_string('a=' || encoded, query_values := 'last') AS JSON)::VARCHAR),
-       hex(CAST(query_params_from_string(encoded || '=v', query_values := 'last') AS JSON)::VARCHAR)
+       hex(CAST(query_params('a=' || encoded, input := 'query', query_values := 'last') AS JSON)::VARCHAR),
+       hex(CAST(query_params(encoded || '=v', input := 'query', query_values := 'last') AS JSON)::VARCHAR)
 FROM cases
 ORDER BY id;
 ----
@@ -128,10 +128,10 @@ empty	7B2261223A6E756C6C7D	7B22223A2276227D
 # string, and it is the repaired string that lands in the result — so two such keys are one key.
 # Deduping on the raw bytes would emit a duplicate key, which is undefined for a MAP consumer.
 query IIII
-SELECT query_params_from_string('%FF=1&%FE=2', query_values := 'last'),
-       cardinality(query_params_from_string('%FF=1&%FE=2')),
-       query_params_from_string('a%FF=1&a%FE=2&a%FD=3', query_values := 'last'),
-       query_params_from_string('a%FF=1&a%FE=2&a%FD=3');
+SELECT query_params('%FF=1&%FE=2', input := 'query', query_values := 'last'),
+       cardinality(query_params('%FF=1&%FE=2', input := 'query')),
+       query_params('a%FF=1&a%FE=2&a%FD=3', input := 'query', query_values := 'last'),
+       query_params('a%FF=1&a%FE=2&a%FD=3', input := 'query');
 ----
 {�=2}	1	{a�=3}	{a�=[1, 2, 3]}
 

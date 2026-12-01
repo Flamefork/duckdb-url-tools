@@ -58,8 +58,8 @@ FROM (
         count(url_query(u)), count(url_fragment(u)), count(url_domain(u)),
         count(url_components(u)), count(query_param(u, key)),
         count(*) FILTER (cardinality(query_params(u)) > 0),
-        count(*) FILTER (cardinality(query_params_loose(u)) > 0),
-        count(*) FILTER (cardinality(query_params_from_string(q, '|')) > 0)
+        count(*) FILTER (cardinality(query_params(u, input := 'loose')) > 0),
+        count(*) FILTER (cardinality(query_params(q, input := 'query', sep := '|')) > 0)
     ]) AS answered
     FROM inputs
 );
@@ -78,8 +78,8 @@ CREATE TEMP MACRO answers(u, q) AS struct_pack(
     scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
     query := url_query(u), fragment := url_fragment(u), domain := url_domain(u),
     params := query_params(u), params_last := query_params(u, 'last'),
-    loose := query_params_loose(u), loose_first := query_params_loose(u, query_values := 'first'),
-    from_string := query_params_from_string(q), from_string_first := query_params_from_string(q, '|', 'first')
+    loose := query_params(u, input := 'loose'), loose_first := query_params(u, input := 'loose', query_values := 'first'),
+    from_string := query_params(q, input := 'query'), from_string_first := query_params(q, 'first', input := 'query', sep := '|')
 );
 
 statement ok
@@ -147,24 +147,24 @@ FROM inputs
 ORDER BY i;
 ----
 
-query IIIIII nosort query_params_loose
+query IIIIII nosort query_params_input_loose
 SELECT i,
-       query_params_loose(u),
-       query_params_loose(u, 'first'),
-       query_params_loose(u, query_values := 'last'),
-       query_params_loose(u, query_values := 'all'),
-       query_params_loose(u, 'first')[key]
+       query_params(u, input := 'loose'),
+       query_params(u, 'first', input := 'loose'),
+       query_params(u, input := 'loose', query_values := 'last'),
+       query_params(u, input := 'loose', query_values := 'all'),
+       query_params(u, 'first', input := 'loose')[key]
 FROM inputs
 ORDER BY i;
 ----
 
-query IIIIII nosort query_params_from_string
+query IIIIII nosort query_params_input_query
 SELECT i,
-       query_params_from_string(q),
-       query_params_from_string(q, '|'),
-       query_params_from_string(q, '|', 'first'),
-       query_params_from_string(q, sep := '|', query_values := 'last'),
-       query_params_from_string(q, query_values := 'all')
+       query_params(q, input := 'query'),
+       query_params(q, input := 'query', sep := '|'),
+       query_params(q, 'first', input := 'query', sep := '|'),
+       query_params(q, input := 'query', sep := '|', query_values := 'last'),
+       query_params(q, input := 'query', query_values := 'all')
 FROM inputs
 ORDER BY i;
 ----
@@ -199,8 +199,8 @@ statement ok
 SET debug_verify_vector='${mode}';
 
 query IIIIIIIII nosort constant_output
-SELECT i, url_host(u), url_port(u), query_params(u, 'last'), query_params_loose(u),
-       query_params_from_string(q, '|'), url_components(u), url_components(u, 'all'), query_param(u, key)
+SELECT i, url_host(u), url_port(u), query_params(u, 'last'), query_params(u, input := 'loose'),
+       query_params(q, input := 'query', sep := '|'), url_components(u), url_components(u, 'all'), query_param(u, key)
 FROM inputs
 WHERE i < 64
 ORDER BY i;

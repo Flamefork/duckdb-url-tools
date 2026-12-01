@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Literal
+from typing import NotRequired
 from typing import TypedDict
 
 BENCH_DIR = Path(__file__).parent
@@ -33,20 +34,34 @@ TARGETS = {
 
 # The loose extraction hand-rolled without the function, the way the sole consumer's `utm_params_json`
 # macro had to write it: find the fragment, shape its pseudo-query, then take the query tail — the
-# same string walked three times, where query_params_loose walks it once. Spelled in stock SQL (the
-# `native` target loads nothing), and written to mirror the loose CONTRACT, the '=' rule included, so
-# the two sides compute one answer and the comparison stays a comparison.
+# same string walked three times, where query_params(…, input := 'loose') walks it once. Spelled in stock
+# SQL (the `native` target loads nothing), and written to mirror the loose CONTRACT, the '=' rule and
+# the opaque-path rule included, so the two sides compute one answer and the comparison stays a comparison.
+#
+# A text is read as a URL when it has a hierarchical path: a scheme followed by '/', a special scheme
+# (whose path is hierarchical without the slash), or a path from '/' that is not protocol-relative. Any
+# other text — a URL with an opaque path ('a:b=1&c=2', 'mailto:…') included — is read by its shape: no
+# fragment, and the query is the tail after its first '?', '#' and all, or the whole text when it has
+# no '?' but has a '='.
+LOOSE_AS_URL = "regexp_matches(url, '^(?i:[a-z][a-z0-9+.-]*:/|(?:https?|wss?|ftp|file):|/(?:[^/]|$))')"
 LOOSE_FRAGMENT = "regexp_extract(url, '#(.*)$', 1)"
 LOOSE_FRAGMENT_QUERY = (
-    f"CASE WHEN strpos(split_part({LOOSE_FRAGMENT}, '?', 1), '=') > 0 THEN {LOOSE_FRAGMENT} "
+    f"CASE WHEN NOT {LOOSE_AS_URL} THEN '' "
+    f"WHEN strpos(split_part({LOOSE_FRAGMENT}, '?', 1), '=') > 0 THEN {LOOSE_FRAGMENT} "
     f"WHEN strpos({LOOSE_FRAGMENT}, '?') > 0 THEN regexp_extract({LOOSE_FRAGMENT}, '\\?(.*)$', 1) "
     f"ELSE '' END"
 )
-LOOSE_QUERY = (
-    "CASE WHEN strpos(url, '?') > 0 THEN regexp_extract(url, '\\?([^#]*)', 1) "
-    "WHEN strpos(url, '=') > 0 AND NOT regexp_matches(url, '^([a-zA-Z][a-zA-Z0-9+.-]*:|/)') THEN url "
-    "ELSE '' END"
-)
+# The lambda shares one '?' search between its test and its substring offset. Keeping it inside
+# ELSE lets DuckDB evaluate it only for text read by its shape.
+LOOSE_QUERY = f"""
+    CASE WHEN {LOOSE_AS_URL} THEN regexp_extract(url, '^[^?#]*\\?([^#]*)', 1)
+         ELSE list_transform([strpos(url, '?')], lambda question:
+             CASE WHEN question > 0 THEN substr(url, question + 1)
+                  WHEN strpos(url, '=') > 0 THEN url
+                  ELSE '' END
+         )[1]
+    END
+"""
 
 
 def loose_entries(source: str) -> str:
@@ -64,6 +79,8 @@ class OperationSpec(TypedDict):
     input: Literal["urls", "query_strings"]
     column: str
     targets: dict[str, str]
+    # The same operation on a build whose query_params signature predates the input parameter.
+    url_tools_before: NotRequired[str]
 
 
 # One entry per operation; `targets` maps target label to the timed expression
@@ -135,19 +152,24 @@ OPERATIONS: dict[str, OperationSpec] = {
         name: OperationSpec(input="urls", column="url", targets={"url_tools": f"url_{name}(url)"})
         for name in ("components", "query", "fragment", "normalize", "origin")
     },
+    # Before the input axis (commit d2aac05 and earlier) the loose reading was query_params_loose, which also
+    # read a URL with an opaque path as a URL. The timed corpus carries two such texts, 'javascript:void(0)'
+    # and 'mailto:', with neither '?' nor '=', so both rules answer {} for them and both spellings do one work.
     "utm_loose": {
         "input": "urls",
         "column": "url",
         "targets": {
-            "url_tools": "query_params_loose(url, 'last')",
+            "url_tools": "query_params(url, 'last', 'loose')",
             "native": f"map_concat({loose_entries(LOOSE_FRAGMENT_QUERY)}, {loose_entries(LOOSE_QUERY)})",
         },
+        "url_tools_before": "query_params_loose(url, 'last')",
     },
     "params_from_string": {
         "input": "query_strings",
         "column": "qs",
+        "url_tools_before": "query_params_from_string(qs, '&', 'last')",
         "targets": {
-            "url_tools": "query_params_from_string(qs, '&', 'last')",
+            "url_tools": "query_params(qs, 'last', 'query')",
             "native": (
                 "map_from_entries([(split_part(p, '=', 1), split_part(p, '=', 2)) "
                 "for p in str_split(nullif(qs, ''), '&')])"
@@ -180,6 +202,16 @@ GATE_URLS = [
     "https://app.example.com/callback?utm_source=email#access_token=t&next=/page?x=1",
     "https://example.com/p?utm_source=news#/cart?utm_source=push&next=/a?b=1",
 ]
+# Hierarchical URLs can have a scheme without a host and a '?' in a fragment value.
+# The remaining rows exercise both ways of finding parameters in text read by its shape.
+LOOSE_ONLY_GATE_URLS = [
+    "myapp:/cart?utm_source=url#promo=frag",
+    "myapp:/p#x=1?y=2",
+    "#/p?promo=frag",
+    "mailto:a@b?subject=x",
+    "utm_source=direct&promo=raw",
+]
+
 GATE_QUERY_STRINGS = [
     "utm_source=news&q=duck",
     "utm_source=email&id=42",
