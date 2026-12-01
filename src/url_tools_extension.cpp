@@ -781,8 +781,8 @@ enum class IriComponent : uint8_t { HOST, USERINFO, PATH, QUERY, FRAGMENT };
 
 constexpr auto IriAsciiLiterals(std::string_view extra) {
 	std::array<bool, 128> allowed {};
-	for (uint8_t byte = 0; byte < allowed.size(); byte++) {
-		allowed[byte] = IsUnreservedAscii(byte);
+	for (size_t byte = 0; byte < allowed.size(); byte++) {
+		allowed[byte] = IsUnreservedAscii(static_cast<uint8_t>(byte));
 	}
 	for (auto ch : std::string_view("!$&'()*+,;=")) {
 		allowed[static_cast<uint8_t>(ch)] = true;
