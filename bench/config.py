@@ -1,4 +1,6 @@
 from pathlib import Path
+from typing import Literal
+from typing import TypedDict
 
 BENCH_DIR = Path(__file__).parent
 DATA_DIR = BENCH_DIR / "data"
@@ -58,6 +60,12 @@ def loose_entries(source: str) -> str:
     )
 
 
+class OperationSpec(TypedDict):
+    input: Literal["urls", "query_strings"]
+    column: str
+    targets: dict[str, str]
+
+
 # One entry per operation; `targets` maps target label to the timed expression
 # over the `_bench_in` temp table (column named by `column`). Only targets with a
 # comparable practical form are present — the absence of a target IS the
@@ -71,7 +79,7 @@ def loose_entries(source: str) -> str:
 #   for junk is empty rather than NULL). netquack/native yield '' throughout.
 # - The map operations time the 'last' mode: MAP(VARCHAR, VARCHAR) is the shape
 #   the netquack/native emulations produce, so the comparison stays a comparison.
-OPERATIONS = {
+OPERATIONS: dict[str, OperationSpec] = {
     "host": {
         "input": "urls",
         "column": "url",
@@ -121,12 +129,11 @@ OPERATIONS = {
             ),
         },
     },
-    "components": {
-        "input": "urls",
-        "column": "url",
-        "targets": {
-            "url_tools": "url_components(url)",
-        },
+    # The other functions with the decode axis, at its default: each reads its own text, so each is a path of
+    # its own to time against the commit before a change to it.
+    **{
+        name: OperationSpec(input="urls", column="url", targets={"url_tools": f"url_{name}(url)"})
+        for name in ("components", "query", "fragment", "normalize", "origin")
     },
     "utm_loose": {
         "input": "urls",
@@ -168,6 +175,7 @@ GATE_URLS = [
     "https://example.com/path/to?utm_source=news&q=duck",
     "https://sub.shop.co.uk:8443/catalog/item?utm_source=email&id=42#frag",
     "http://example.org/a/b/c?utm_source=cpc&ref=x",
+    "https://example.com/p?{a=1&utm_source=email#{a",
     "https://shop.example.com/app?utm_source=email&id=7#/cart?promo=x",
     "https://app.example.com/callback?utm_source=email#access_token=t&next=/page?x=1",
     "https://example.com/p?utm_source=news#/cart?utm_source=push&next=/a?b=1",

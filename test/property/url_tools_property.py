@@ -424,6 +424,10 @@ def test_accessors_agree_with_components(url: str) -> None:
     assert_accessors_agree(sql_literal(url), URL_ACCESSORS)
 
 
+# The accessors that take the decode axis.
+TEXT_ACCESSORS = ("url_host", "url_path", "url_query", "url_fragment")
+
+
 # The schemes the verbatim properties declare: one the prefixes start inputs with, one they do not.
 VERBATIM_SCHEMES = "['goal', 'autogoal']"
 # The accessors that take the list.
@@ -478,6 +482,101 @@ def test_domain_is_a_suffix_of_the_host(url: str) -> None:
     assert host is not None, f"url_domain is {domain!r} for a URL with no host at all"
     assert host.endswith(domain), f"url_domain {domain!r} is not a suffix of the host {host!r}"
     assert "." in domain, f"url_domain {domain!r} carries no dot, so it is not a suffix plus a label"
+
+
+DECODE_MODES = ("whatwg", "iri", "full")
+URL_WITH_ESCAPED_COMPONENTS = "https://xn--e1afmkfd.xn--p1ai/%D0%BF%7e%2f?q=%EE%80%80#%E2%80%AE"
+# The decode calls that do not return a url_components field or the struct itself.
+OTHER_DECODE_CALLS = [
+    "url_domain({u}, decode := '{mode}')",
+    "url_normalize({u}, decode := '{mode}')",
+    "url_normalize('../c', {u}, '{mode}')",
+    "url_origin({u}, decode := '{mode}')",
+]
+
+# Text dense in what the decode axis reads: escapes of every byte class — unreserved and reserved ASCII,
+# lead and continuation bytes, bytes outside UTF-8, a bidi control's, a private-use character's — and the
+# delimiters they sit between, after a host in punycode, an opaque host or no host at all.
+escape_tokens = st.sampled_from(
+    ["%D0", "%bf", "%E2", "%80", "%AE", "%ff", "%7e", "%2F", "%25", "%00", "%C2", "%85", "%EE", "%F0", "%9F", "%98"]
+    + ["%", "%4", "a", "/", "?", "#", ".", "@", ":", " ", "|", "[", "]", "{", "}", "^", "`", '"', "<", ">", "\\"]
+)
+escaped_inputs = st.builds(
+    lambda prefix, tokens: prefix + "".join(tokens),
+    st.sampled_from(["https://xn--e1afmkfd.xn--p1ai/", "https://a.xn--zz.com/", "myapp://", "s:", "/", "https://x/?"]),
+    st.lists(escape_tokens, max_size=24),
+)
+
+
+# Totality of the decode axis: in every mode each function with the axis answers without an error, and
+# never with an empty string — decoding an escape never empties a component. The accessors agree with the
+# struct's fields in each mode. The URL with escaped components requires a result with all four text fields.
+@PROPERTY_SETTINGS
+@example(url=URL_WITH_ESCAPED_COMPONENTS)
+@example(url="myapp://%D0%9F%ff/%C2%85")
+@example(url="https://x/%F0%9F%98")
+@example(url="/a/%00%25")
+@given(url=st.one_of(url_inputs, escaped_inputs))
+def test_decode_total(url: str) -> None:
+    literal = sql_literal(url)
+    for mode in DECODE_MODES:
+        components = assert_accessors_agree(literal, TEXT_ACCESSORS, f", decode := '{mode}'")
+        if url == URL_WITH_ESCAPED_COMPONENTS:
+            assert components is not None, f"url_components({literal}, decode := '{mode}') answered NULL"
+            for accessor in TEXT_ACCESSORS:
+                field = URL_ACCESSORS[accessor]
+                assert components[field], f"url_components({literal}, decode := '{mode}').{field} has no text"
+        if components is not None:
+            for field, value in components.items():
+                assert value != "", f"url_components({literal}, decode := '{mode}').{field} answered an empty string"
+        for call in OTHER_DECODE_CALLS:
+            expression = call.format(u=literal, mode=mode)
+            result = SESSION.read(expression)
+            assert not isinstance(result, UrlToolsSession.Errored), f"{expression} errored: {result.message}"
+            assert result != "", f"{expression} answered an empty string"
+
+
+# The ASCII grammar of RFC 3987 §2.2. The Unicode escape policy has its own SQLLogic cases.
+def iri_text(extra: str = "") -> str:
+    return rf"(?:[A-Za-z0-9._~!$&'()*+,;=\-{extra}]|%[A-Fa-f0-9]{{2}}|[^\x00-\x7F])*"
+
+
+IRI_HOST = rf"(?:{iri_text()}|\[[0-9A-Fa-f:]+\])"
+IRI_PATH = iri_text(":@/")
+IRI_QUERY_OR_FRAGMENT = iri_text(":@/?")
+IRI_AUTHORITY = rf"(?:{iri_text(':')}@)?{IRI_HOST}(?::[0-9]*)?"
+IRI_ACCESSORS = {
+    "url_host": re_compile(IRI_HOST),
+    "url_path": re_compile(IRI_PATH),
+    "url_query": re_compile(IRI_QUERY_OR_FRAGMENT),
+    "url_fragment": re_compile(IRI_QUERY_OR_FRAGMENT),
+}
+# Once '//' opens an authority after a scheme, the host cannot match as part of the path.
+IRI_NORMALIZED = re_compile(
+    rf"(?:[A-Za-z][A-Za-z0-9+.\-]*:(?://{IRI_AUTHORITY}(?=/|[?#]|$)|(?!//))|(?=/))"
+    + rf"{IRI_PATH}(?:\?{IRI_QUERY_OR_FRAGMENT})?(?:#{IRI_QUERY_OR_FRAGMENT})?"
+)
+IRI_COMPLETE_INPUT = 's://u%:p%@h"`{a}%:42/p|%?q^%#f#%'
+
+
+@PROPERTY_SETTINGS
+@example(url=IRI_COMPLETE_INPUT)
+@example(url='https://a"`{b}.xn--p1ai:8443/')
+@example(url="s://[::1]:42/a%")
+@example(url="s:a b<>")
+@example(url="/p[]?q^#f#")
+@given(url=st.one_of(url_inputs, escaped_inputs))
+def test_iri_ascii_grammar(url: str) -> None:
+    literal = sql_literal(url)
+    grammars = IRI_ACCESSORS | {"url_normalize": IRI_NORMALIZED}
+    calls = ", ".join(f"{name} := {name}({literal}, decode := 'iri')" for name in grammars)
+    result = read_json(f"struct_pack({calls})")
+    for name, grammar in grammars.items():
+        value = result[name]
+        if url == IRI_COMPLETE_INPUT:
+            assert value, f"{name} returned no text for {url!r}"
+        if value is not None:
+            assert grammar.fullmatch(value), f"{name} on {url!r} produced invalid IRI text {value!r}"
 
 
 # Totality of the string-to-string functions: url_normalize never raises, whatever the input and the
@@ -606,6 +705,16 @@ def surface_calls(separator: str) -> list[str]:
     calls += ["url_normalize(u, 'https://example.com/a/b')"]
     calls += [f"{accessor}(u, {VERBATIM_SCHEMES})" for accessor in TAIL_ACCESSORS]
     calls += [f"url_components(u, '{mode}', {VERBATIM_SCHEMES})" for mode in QUERY_VALUES_MODES]
+    # The decoding modes share the local state's decode buffers, positional and named.
+    for mode in DECODE_MODES:
+        if mode == "whatwg":
+            continue
+        calls += [f"{accessor}(u, decode := '{mode}')" for accessor in TEXT_ACCESSORS]
+        calls += [f"url_components(u, decode := '{mode}')"]
+        calls += [call.format(u="u", mode=mode) for call in OTHER_DECODE_CALLS]
+        calls += [f"{accessor}(u, '{mode}')" for accessor in ("url_host", "url_domain", "url_origin")]
+        calls += [f"{accessor}(u, {VERBATIM_SCHEMES}, '{mode}')" for accessor in TAIL_ACCESSORS]
+        calls += [f"url_components(u, 'all', {VERBATIM_SCHEMES}, '{mode}')", f"url_normalize(u, u, '{mode}')"]
     for function, args, modes in AXIS_FUNCTIONS:
         calls.append(f"{function}({args})")
         calls += [f"{function}({args}, '{mode}')" for mode in modes]
@@ -645,6 +754,7 @@ def sql_cell(text: str | None) -> str:
 )
 @example(rows=[("k=v1|k2=v2|k=v3", "k"), ("Заголовок?utm=1", "utm"), ("", "")], separator="|")
 @example(rows=[("a=1;;b=2;;a=3", None), (None, "a"), ("b=4", "b")], separator=";;")
+@example(rows=[("https://пример.рф/a", None), ("https://кто.рф/b", None)], separator="&")
 @given(
     rows=st.lists(
         st.tuples(st.one_of(st.none(), url_inputs), st.one_of(st.none(), st.text(max_size=8))),
@@ -678,6 +788,8 @@ PROPERTIES = [
     test_domain_is_a_suffix_of_the_host,
     test_url_normalize_total,
     test_url_origin_total,
+    test_decode_total,
+    test_iri_ascii_grammar,
     test_query_params_loose_total,
     test_loose_is_conservative,
     test_query_params_from_string_total,

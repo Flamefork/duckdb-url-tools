@@ -14,6 +14,7 @@ from config import DEFAULT_THREADS
 from config import GATE_QUERY_STRINGS
 from config import GATE_URLS
 from config import OPERATIONS
+from config import OperationSpec
 from config import RESULTS_DIR
 from config import SCHEMA_VERSION
 from config import SIZES
@@ -77,17 +78,16 @@ def connect(target_label: str, builds: dict[str, Path]) -> duckdb.DuckDBPyConnec
     return con
 
 
-def operation_targets(spec: dict, builds: dict[str, Path]) -> dict[str, str]:
+def operation_targets(spec: OperationSpec, builds: dict[str, Path]) -> dict[str, str]:
     targets = dict(spec["targets"])
     if "url_tools" in targets:
         targets |= {label: targets["url_tools"] for label in builds if label != "url_tools"}
     return targets
 
 
-def normalize_gate_value(value: object) -> object:
-    # url_tools returns query params as JSON text while the MAP emulations
-    # return dicts; fold both into plain dicts so equality means the same thing.
-    if isinstance(value, str) and value.startswith("{"):
+def normalize_gate_value(value: object, result_type: str) -> object:
+    # JSON values arrive as text while MAP values arrive as dicts.
+    if result_type == "JSON" and isinstance(value, str):
         return json.loads(value)
     if isinstance(value, dict):
         return {str(key): str(item) for key, item in value.items()}
@@ -104,7 +104,10 @@ def gate_rows_sql(column: str, values: list[str]) -> str:
 # exactly. A silent semantic divergence would otherwise turn the throughput
 # comparison into a comparison of different work.
 def run_gate(
-    operations: dict[str, dict], plan: dict[str, dict[str, str]], target_labels: set[str], builds: dict[str, Path]
+    operations: dict[str, OperationSpec],
+    plan: dict[str, dict[str, str]],
+    target_labels: set[str],
+    builds: dict[str, Path],
 ) -> None:
     for operation, spec in operations.items():
         targets = plan[operation]
@@ -115,8 +118,9 @@ def run_gate(
         for label, expr in targets.items():
             con = connect(label, builds)
             con.execute(gate_rows_sql(spec["column"], gate_values))
-            rows = con.execute(f"SELECT {expr} FROM _bench_in").fetchall()
-            outputs[label] = [normalize_gate_value(value) for (value,) in rows]
+            result = con.execute(f"SELECT {expr} FROM _bench_in")
+            result_type = str(result.description[0][1])
+            outputs[label] = [normalize_gate_value(value, result_type) for (value,) in result.fetchall()]
             con.close()
         reference_label = next(iter(outputs))
         for label, values in outputs.items():
@@ -143,7 +147,7 @@ class ResultRow(TypedDict):
 # Why the targets take turns is in bench/README.md. Shifting the order each round puts every target in every
 # position once there are at least as many rounds as targets. Returns each target's timings in milliseconds.
 def run_case(
-    targets: dict[str, str], builds: dict[str, Path], spec: dict, size: str, threads: int, runs: int
+    targets: dict[str, str], builds: dict[str, Path], spec: OperationSpec, size: str, threads: int, runs: int
 ) -> dict[str, list[float]]:
     input_sql = (
         f"CREATE OR REPLACE TEMP TABLE _bench_in AS "

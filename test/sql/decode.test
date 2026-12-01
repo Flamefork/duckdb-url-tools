@@ -1,0 +1,457 @@
+# name: test/sql/decode.test
+# description: The decode axis spells URL text as WHATWG serializes it, as an IRI, or fully decoded
+# group: [sql]
+
+require url_tools
+
+# One URL in the three modes: 'whatwg' is the parser's lossless serialization; 'iri' shows the host in
+# unicode, non-ASCII as characters and an escaped unreserved character as itself, keeping every other ASCII
+# escape with its hex in upper case; 'full' decodes every escape, so '%2F' reads as a real '/'.
+query IIII
+SELECT url_host(u, decode := 'whatwg'), url_path(u, decode := 'whatwg'), url_query(u, decode := 'whatwg'),
+       url_fragment(u, decode := 'whatwg')
+FROM (VALUES ('https://ПРИМЕР.рф/путь/a%2fb%20c/%7e?q=a+b%26c%20d&x=цвет#раздел 2')) t(u);
+----
+xn--e1afmkfd.xn--p1ai	/%D0%BF%D1%83%D1%82%D1%8C/a%2fb%20c/%7e	q=a+b%26c%20d&x=%D1%86%D0%B2%D0%B5%D1%82	%D1%80%D0%B0%D0%B7%D0%B4%D0%B5%D0%BB%202
+
+query IIII
+SELECT url_host(u, decode := 'iri'), url_path(u, decode := 'iri'), url_query(u, decode := 'iri'),
+       url_fragment(u, decode := 'iri')
+FROM (VALUES ('https://ПРИМЕР.рф/путь/a%2fb%20c/%7e?q=a+b%26c%20d&x=цвет#раздел 2')) t(u);
+----
+пример.рф	/путь/a%2Fb%20c/~	q=a+b%26c%20d&x=цвет	раздел%202
+
+# On 'full' the query string is decoded whole: an escaped '&' reads as a separator, and '+' stays '+' — form
+# decoding is the parameters' business, not the URL text's.
+query IIII
+SELECT url_host(u, decode := 'full'), url_path(u, decode := 'full'), url_query(u, decode := 'full'),
+       url_fragment(u, decode := 'full')
+FROM (VALUES ('https://ПРИМЕР.рф/путь/a%2fb%20c/%7e?q=a+b%26c%20d&x=цвет#раздел 2')) t(u);
+----
+пример.рф	/путь/a/b c/~	q=a+b&c d&x=цвет	раздел 2
+
+# 'whatwg' is the default: the named and the positional spelling equal the call without the axis.
+query IIIIIIII
+SELECT bool_and(url_host(u, decode := 'whatwg') IS NOT DISTINCT FROM url_host(u)
+            AND url_host(u, 'whatwg') IS NOT DISTINCT FROM url_host(u)),
+       bool_and(url_path(u, decode := 'whatwg') IS NOT DISTINCT FROM url_path(u)
+            AND url_path(u, []::VARCHAR[], 'whatwg') IS NOT DISTINCT FROM url_path(u)),
+       bool_and(url_query(u, decode := 'whatwg') IS NOT DISTINCT FROM url_query(u)
+            AND url_query(u, []::VARCHAR[], 'whatwg') IS NOT DISTINCT FROM url_query(u)),
+       bool_and(url_fragment(u, decode := 'whatwg') IS NOT DISTINCT FROM url_fragment(u)
+            AND url_fragment(u, []::VARCHAR[], 'whatwg') IS NOT DISTINCT FROM url_fragment(u)),
+       bool_and(url_components(u, decode := 'whatwg') IS NOT DISTINCT FROM url_components(u)
+            AND url_components(u, 'raw', []::VARCHAR[], 'whatwg') IS NOT DISTINCT FROM url_components(u)),
+       bool_and(url_domain(u, decode := 'whatwg') IS NOT DISTINCT FROM url_domain(u)
+            AND url_domain(u, 'whatwg') IS NOT DISTINCT FROM url_domain(u)),
+       bool_and(url_normalize(u, decode := 'whatwg') IS NOT DISTINCT FROM url_normalize(u)
+            AND url_normalize(u, NULL, 'whatwg') IS NOT DISTINCT FROM url_normalize(u)),
+       bool_and(url_origin(u, decode := 'whatwg') IS NOT DISTINCT FROM url_origin(u)
+            AND url_origin(u, 'whatwg') IS NOT DISTINCT FROM url_origin(u))
+FROM (VALUES ('https://ПРИМЕР.рф/путь/a%2fb%20c/%7e?q=a+b%26c%20d&x=цвет#раздел 2'),
+             ('https://user:p%C3%A9@a.xn--e1afmkfd.xn--p1ai:8080/%FF?%EE%80%80#%7e'), ('myapp://Пример.рф/x%20y'),
+             ('/a/%7e'), ('not a url'), (''), (NULL)) t(u);
+----
+true	true	true	true	true	true	true	true
+
+# The positional spelling is the named one: decode is the last parameter of every signature.
+query IIIIIIII
+SELECT url_host(u, 'iri') = url_host(u, decode := 'iri'),
+       url_path(u, []::VARCHAR[], 'full') = url_path(u, decode := 'full'),
+       url_query(u, []::VARCHAR[], 'iri') = url_query(u, decode := 'iri'),
+       url_fragment(u, []::VARCHAR[], 'full') = url_fragment(u, decode := 'full'),
+       url_components(u, 'raw', []::VARCHAR[], 'iri') = url_components(u, decode := 'iri'),
+       url_domain(u, 'iri') = url_domain(u, decode := 'iri'),
+       url_normalize(u, NULL, 'full') = url_normalize(u, decode := 'full'),
+       url_origin(u, 'iri') = url_origin(u, decode := 'iri')
+FROM (VALUES ('https://a.ПРИМЕР.рф/путь%20x?q=%7e#%41')) t(u);
+----
+true	true	true	true	true	true	true	true
+
+# Escapes of ASCII on 'iri': an unreserved character is decoded whatever the case of its hex, every other
+# byte stays escaped with upper-case hex — '%25' included, so the text never gains a '%' that was not one.
+query II
+SELECT url_path('https://x/%7e%41%2d%5F%2e', decode := 'iri'), url_path('https://x/%2f%3a%3F%20%25%5c', decode := 'iri');
+----
+/~A-_.	/%2F%3A%3F%20%25%5C
+
+# The same escapes on 'full' are all decoded.
+query II
+SELECT url_path('https://x/%7e%41%2d%5F%2e', decode := 'full'), url_path('https://x/%2f%3a%3F%20%25%5c', decode := 'full');
+----
+/~A-_.	//:? %\
+
+# A '%' outside an escape becomes '%25' on 'iri'. Adjacent escapes of hex digits still decode.
+query III
+SELECT url_path('https://x/a%zz%4', decode := 'iri'), url_path('https://x/a%zz%4', decode := 'whatwg'),
+       url_path('https://x/a%zz%4', decode := 'full');
+----
+/a%25zz%254	/a%zz%4	/a%zz%4
+
+query IIII
+SELECT url_normalize('https://x/a%%32Fb', decode := 'iri'),
+       url_normalize('https://x/a%2fb', decode := 'iri'),
+       url_path('https://x/%2%66/%%32%46', decode := 'iri'),
+       url_path('https://x/100%', decode := 'iri');
+----
+https://x/a%252Fb	https://x/a%2Fb	/%252f/%252F	/100%25
+
+query IIIIIIII
+SELECT url_normalize('https://x/a%%32Fb', decode := 'whatwg'), url_normalize('https://x/a%%32Fb', decode := 'full'),
+       url_normalize('https://x/a%2fb', decode := 'whatwg'), url_normalize('https://x/a%2fb', decode := 'full'),
+       url_path('https://x/%2%66/%%32%46', decode := 'whatwg'), url_path('https://x/%2%66/%%32%46', decode := 'full'),
+       url_path('https://x/100%', decode := 'whatwg'), url_path('https://x/100%', decode := 'full');
+----
+https://x/a%%32Fb	https://x/a%2Fb	https://x/a%2fb	https://x/a/b	/%2%66/%%32%46	/%2f/%2F	/100%	/100%
+
+# ASCII literals follow the grammar of the component. The first '#' is the fragment delimiter.
+query IIII
+SELECT url_path('s://x/p|{}^`"<>\[]', decode := 'iri'), url_path('s:a b"<>\z?x', decode := 'iri'),
+       url_query('s://x/p?q=^{}[]|\%?x', decode := 'iri'), url_fragment('s://x/p##p#q', decode := 'iri');
+----
+/p%7C%7B%7D%5E%60%22%3C%3E%5C%5B%5D	a%20b%22%3C%3E%5Cz	q=%5E%7B%7D%5B%5D%7C%5C%25?x	%23p%23q
+
+query IIII
+SELECT url_path('s://x/p|{}^`"<>\[]', decode := 'whatwg'), url_path('s:a b"<>\z?x', decode := 'whatwg'),
+       url_query('s://x/p?q=^{}[]|\%?x', decode := 'whatwg'), url_fragment('s://x/p##p#q', decode := 'whatwg');
+----
+/p|%7B%7D%5E%60%22%3C%3E\[]	a b"<>\z	q=^{}[]|\%?x	#p#q
+
+query IIII
+SELECT url_path('s://x/p|{}^`"<>\[]', decode := 'full'), url_path('s:a b"<>\z?x', decode := 'full'),
+       url_query('s://x/p?q=^{}[]|\%?x', decode := 'full'), url_fragment('s://x/p##p#q', decode := 'full');
+----
+/p|{}^`"<>\[]	a b"<>\z	q=^{}[]|\%?x	#p#q
+
+# Test reg-name literals both after ToUnicode and in an opaque host.
+query III
+SELECT url_host('https://a"`{b}.xn--p1ai/', decode := 'iri'), url_host('https://a"`{b}.xn--p1ai/', decode := 'whatwg'),
+       url_host('https://a"`{b}.xn--p1ai/', decode := 'full');
+----
+a%22%60%7Bb%7D.рф	a"`{b}.xn--p1ai	a"`{b}.рф
+
+query III
+SELECT url_host('s://a"`{b}%/p', decode := 'iri'), url_host('s://a"`{b}%/p', decode := 'whatwg'),
+       url_host('s://a"`{b}%/p', decode := 'full');
+----
+a%22%60%7Bb%7D%25	a"`{b}%	a"`{b}%
+
+query I
+SELECT url_domain('https://shop.a"`{b}.com/', decode := 'iri');
+----
+a%22%60%7Bb%7D.com
+
+# Serialized delimiters and IP literals remain structural.
+query III
+SELECT url_normalize('https://u%:p%@x:8443/p?x%#f#%', decode := 'iri'),
+       url_normalize('https://u%:p%@x:8443/p?x%#f#%', decode := 'whatwg'),
+       url_normalize('https://u%:p%@x:8443/p?x%#f#%', decode := 'full');
+----
+https://u%25:p%25@x:8443/p?x%25#f%23%25	https://u%:p%@x:8443/p?x%#f#%	https://u%:p%@x:8443/p?x%#f#%
+
+query III
+SELECT url_origin('https://a"`{b}.xn--p1ai:8443/', decode := 'iri'),
+       url_origin('https://a"`{b}.xn--p1ai:8443/', decode := 'whatwg'),
+       url_origin('https://a"`{b}.xn--p1ai:8443/', decode := 'full');
+----
+https://a%22%60%7Bb%7D.рф:8443	https://a"`{b}.xn--p1ai:8443	https://a"`{b}.рф:8443
+
+query III
+SELECT url_normalize('s://[::1]:42/a%', decode := 'iri'), url_normalize('s://[::1]:42/a%', decode := 'whatwg'),
+       url_normalize('s://[::1]:42/a%', decode := 'full');
+----
+s://[::1]:42/a%25	s://[::1]:42/a%	s://[::1]:42/a%
+
+# What does not decode losslessly stays an escape on 'iri' — a byte outside UTF-8, a broken sequence, a
+# bidi control — and on 'full' becomes U+FFFD byte by byte, while a character IRI forbids is decoded.
+query II
+SELECT url_path('https://x/a%FFb%E2%80%AEc', decode := 'iri'), url_path('https://x/a%FFb%E2%80%AEc', decode := 'full');
+----
+/a%FFb%E2%80%AEc	/a�b‮c
+
+query III
+SELECT url_path('https://x/a%D0b', decode := 'iri'), url_path('https://x/%d0%bf%d0', decode := 'iri'),
+       url_path('https://x/%D0%BF%D0', decode := 'full');
+----
+/a%D0b	/п%D0	/п�
+
+# A C1 control (U+0085) and the left-to-right mark (U+200E) lie outside what an IRI carries.
+query IIII
+SELECT url_path('https://x/%C2%85', decode := 'iri'), url_path('https://x/%E2%80%8E', decode := 'iri'),
+       url_path('https://x/%C2%85', decode := 'full') = '/' || chr(133),
+       url_path('https://x/%E2%80%8E', decode := 'full') = '/' || chr(8206);
+----
+/%C2%85	/%E2%80%8E	true	true
+
+# The Arabic letter mark and directional isolates are also Bidi_Control.
+query III
+SELECT url_path('https://x/%D8%9C%E2%81%A6', decode := 'iri'),
+       url_path('https://x/%D8%9C%E2%81%A6', decode := 'full') = '/' || chr(1564) || chr(8294),
+       url_path('https://x/%D8%9C%E2%81%A6', decode := 'whatwg');
+----
+/%D8%9C%E2%81%A6	true	/%D8%9C%E2%81%A6
+
+query I
+SELECT url_path('https://x/%E2%81%A7%E2%81%A8%E2%81%A9', decode := 'iri');
+----
+/%E2%81%A7%E2%81%A8%E2%81%A9
+
+# A private-use character (U+E000) is an IRI character only in the query (iprivate).
+query III
+SELECT url_query('https://x/?%EE%80%80', decode := 'iri') = chr(57344), url_path('https://x/%EE%80%80', decode := 'iri'),
+       url_fragment('https://x/#%EE%80%80', decode := 'iri');
+----
+true	/%EE%80%80	%EE%80%80
+
+# '%00' decodes to the NUL character on 'full', as a parameter value does; 'iri' keeps it escaped.
+query II
+SELECT url_path('https://x/a%00b', decode := 'full') = '/a' || chr(0) || 'b', url_path('https://x/a%00b', decode := 'iri');
+----
+true	/a%00b
+
+# A special scheme's host goes through ToUnicode on 'iri' and 'full' alike. On error the whole
+# domain stays in ASCII, and an IP host does not change.
+query IIIII
+SELECT url_host('https://a.xn--e1afmkfd.xn--p1ai/', decode := 'full'), url_host('https://xn--zz.com/', decode := 'iri'),
+       url_host('http://1.2.3.4/', decode := 'iri'), url_host('http://[::1]/', decode := 'full'),
+       url_host('https://Example.COM/', decode := 'iri');
+----
+a.пример.рф	xn--zz.com	1.2.3.4	[::1]	example.com
+
+# Invalid punycode, bidi and ContextJ errors each keep the valid neighboring label in ASCII.
+query III
+SELECT url_host(u, 'iri'), url_host(u, 'full'), url_host(u, 'whatwg')
+FROM (VALUES ('https://xn--zz.xn--9ca.com/'), ('https://xn--a-0hc.xn--9ca.com/'),
+             ('https://xn--a-tgn.xn--9ca.com/'), ('https://xn--9ca.com/')) t(u);
+----
+xn--zz.xn--9ca.com	xn--zz.xn--9ca.com	xn--zz.xn--9ca.com
+xn--a-0hc.xn--9ca.com	xn--a-0hc.xn--9ca.com	xn--a-0hc.xn--9ca.com
+xn--a-tgn.xn--9ca.com	xn--a-tgn.xn--9ca.com	xn--a-tgn.xn--9ca.com
+é.com	é.com	xn--9ca.com
+
+# All host readers use the same domain decision, even when url_domain returns only a suffix.
+query IIIIII
+SELECT url_components(u, decode := 'iri').host, url_components(u, decode := 'full').host,
+       url_domain(u, 'iri'), url_domain(u, 'full'), url_origin(u, 'iri'), url_origin(u, 'full')
+FROM (VALUES ('https://xn--zz.xn--9ca.com/'), ('https://xn--p1ai.xn--9ca.com/')) t(u);
+----
+xn--zz.xn--9ca.com	xn--zz.xn--9ca.com	xn--9ca.com	xn--9ca.com	https://xn--zz.xn--9ca.com	https://xn--zz.xn--9ca.com
+рф.é.com	рф.é.com	é.com	é.com	https://рф.é.com	https://рф.é.com
+
+query III
+SELECT url_normalize(u, decode := 'iri'), url_normalize(u, decode := 'full'),
+       url_normalize(url_normalize(u, decode := 'iri')) = u AND url_normalize(url_normalize(u, decode := 'full')) = u
+FROM (VALUES ('https://xn--zz.xn--9ca.com/'), ('https://xn--a-0hc.xn--9ca.com/'), ('https://xn--9ca.com/')) t(u);
+----
+https://xn--zz.xn--9ca.com/	https://xn--zz.xn--9ca.com/	true
+https://xn--a-0hc.xn--9ca.com/	https://xn--a-0hc.xn--9ca.com/	true
+https://é.com/	https://é.com/	true
+
+# Each ACE label occupies 25 bytes with its dot and expands to 55 bytes in UTF-8. Re-parsing
+# the Unicode domain would exceed ada's 16384-byte limit.
+query III
+WITH input AS (
+    SELECT 'https://' || repeat('xn--4gq' || repeat('a', 17) || '.', 640) || 'com/' AS u
+)
+SELECT url_normalize(u, decode := 'iri') = u, url_normalize(u, decode := 'full') = u,
+       url_normalize(url_normalize(u, decode := 'iri')) = u
+FROM input;
+----
+true	true	true
+
+# A non-special scheme's host is opaque, percent-encoded text, with its case kept.
+query III
+SELECT url_host('myapp://Пример.рф/x', decode := 'iri'), url_host('myapp://a%2fb%7e%FF/x', decode := 'iri'),
+       url_host('myapp://a%2fb%7e%FF/x', decode := 'full');
+----
+Пример.рф	a%2Fb~%FF	a/b~�
+
+# url_domain finds the registrable domain as it always does, then spells it by its scheme's host rule.
+query III
+SELECT url_domain('https://shop.ПРИМЕР.рф/', decode := 'whatwg'), url_domain('https://shop.ПРИМЕР.рф/', decode := 'iri'),
+       url_domain('https://shop.ПРИМЕР.рф/', decode := 'full');
+----
+xn--e1afmkfd.xn--p1ai	пример.рф	пример.рф
+
+query II
+SELECT url_domain('http://1.2.3.4/', decode := 'iri'), url_domain('https://com/', decode := 'iri');
+----
+NULL	NULL
+
+# url_components: the axis spells host, path, fragment and the raw query; the parameter map decodes its
+# values as form values in every mode, and scheme and port do not change.
+query I
+SELECT url_components('HTTPS://ПРИМЕР.рф:8443/p%7e%2f?a=%41%20b&c=%2B#%7e%2f', 'raw', decode := 'iri');
+----
+{'scheme': https, 'host': пример.рф, 'port': 8443, 'path': /p~%2F, 'query': 'a=A%20b&c=%2B', 'fragment': ~%2F}
+
+query I
+SELECT url_components('HTTPS://ПРИМЕР.рф:8443/p%7e%2f?a=%41%20b&c=%2B#%7e%2f', 'all', decode := 'full');
+----
+{'scheme': https, 'host': пример.рф, 'port': 8443, 'path': /p~/, 'query_params': {a=[A b], c=[+]}, 'fragment': ~/}
+
+query I
+SELECT url_components('HTTPS://ПРИМЕР.рф:8443/p?a=%41%20b&c=%2B', 'all', decode := 'whatwg').query_params
+     = url_components('HTTPS://ПРИМЕР.рф:8443/p?a=%41%20b&c=%2B', 'all', decode := 'full').query_params;
+----
+true
+
+# A verbatim tail is text, not a URL path: the axis leaves it as written, while the host still decodes.
+query III
+SELECT url_path('goal://site/a%20b%7e?x#y', ['goal'], 'full'),
+       url_query('goal://site/a%20b%7e?x#y', ['goal'], 'full'),
+       url_components('goal://Сайт/a%20b%7e?x', verbatim_path_schemes := ['goal'], decode := 'iri');
+----
+/a%20b%7e?x#y	NULL	{'scheme': goal, 'host': Сайт, 'port': NULL, 'path': /a%20b%7e?x, 'query': NULL, 'fragment': NULL}
+
+query I
+SELECT url_path('goal://site/literal|%?x#y', ['goal'], 'iri');
+----
+/literal|%?x#y
+
+# The private-use character decodes in the query and remains escaped in the fragment.
+query I
+SELECT url_normalize('https://user:p%c3%a9%2f@xn--e1afmkfd.xn--p1ai:8080/%D0%BF%7e?%EE%80%80=%2f#%EE%80%80', NULL, 'iri')
+     = 'https://user:pé%2F@пример.рф:8080/п~?' || chr(57344) || '=%2F#%EE%80%80';
+----
+true
+
+# On 'full' the string loses its structure: an escaped '/' and '?' read like real ones.
+query II
+SELECT url_normalize('https://xn--e1afmkfd.xn--p1ai/a%2fb%3Fc?d%23e', decode := 'full'),
+       url_normalize('/a/%7e/../%e2%82%ac?x%FF', decode := 'full');
+----
+https://пример.рф/a/b?c?d#e	/a/€?x�
+
+# With a base the reference resolves first, and the result is decoded.
+query II
+SELECT url_normalize('../%D1%8F', 'https://ПРИМЕР.рф/a/b', 'iri'), url_normalize('../%D1%8F', base := 'https://ПРИМЕР.рф/a/b', decode := 'full');
+----
+https://пример.рф/я	https://пример.рф/я
+
+# A NULL base is still no base.
+query I
+SELECT url_normalize('https://x/a', NULL, 'iri');
+----
+https://x/a
+
+# url_origin: only the host can change; an IP host and a port stay.
+query IIII
+SELECT url_origin('https://ПРИМЕР.рф:8443/p%7e', 'iri'), url_origin('blob:https://xn--e1afmkfd.xn--p1ai/x', 'full'),
+       url_origin('http://[::1]:8080/', 'iri'), url_origin('myapp://Пример.рф/', 'iri');
+----
+https://пример.рф:8443	https://пример.рф	http://[::1]:8080	NULL
+
+# Totality in every mode: junk, empty and NULL input answer NULL, never an error, and an empty component
+# stays NULL.
+query IIIIIIII
+SELECT url_host(u, decode := 'full'), url_path(u, decode := 'full'), url_query(u, decode := 'full'),
+       url_fragment(u, decode := 'full'), url_components(u, decode := 'full'), url_domain(u, decode := 'full'),
+       url_normalize(u, decode := 'full'), url_origin(u, decode := 'full')
+FROM (VALUES ('not a url'), (''), (NULL), ('http://[invalid')) t(u);
+----
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+query IIIIIIII
+SELECT url_host(u, decode := 'iri'), url_path(u, decode := 'iri'), url_query(u, decode := 'iri'),
+       url_fragment(u, decode := 'iri'), url_components(u, decode := 'iri'), url_domain(u, decode := 'iri'),
+       url_normalize(u, decode := 'iri'), url_origin(u, decode := 'iri')
+FROM (VALUES ('not a url'), (''), (NULL), ('http://[invalid')) t(u);
+----
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+query IIII
+SELECT url_host('mailto:a@b', decode := 'iri'), url_query('https://x/p?', decode := 'full'),
+       url_fragment('https://x/p#', decode := 'iri'), url_path('/a%7e', decode := 'iri');
+----
+NULL	NULL	NULL	/a~
+
+# The axis is a constant of the call, checked at bind like query_values.
+statement error
+SELECT url_host('https://x/', decode := 'typo');
+----
+Binder Error: url_host: unknown decode 'typo', expected one of 'whatwg', 'iri', 'full'
+
+statement error
+SELECT url_path('https://x/', decode := NULL);
+----
+Binder Error: url_path: decode must not be NULL, expected one of 'whatwg', 'iri', 'full'
+
+statement error
+SELECT url_normalize('https://x/', NULL, NULL);
+----
+Binder Error: url_normalize: decode must not be NULL, expected one of 'whatwg', 'iri', 'full'
+
+statement error
+SELECT url_origin(u, decode := m) FROM (VALUES ('https://x/', 'iri')) t(u, m);
+----
+Binder Error: url_origin: decode must be a constant, one of 'whatwg', 'iri', 'full'
+
+statement error
+SELECT url_components('https://x/', 'raw', []::VARCHAR[], 'IRI');
+----
+Binder Error: url_components: unknown decode 'IRI', expected one of 'whatwg', 'iri', 'full'
+
+# Each function names itself in the error.
+statement error
+SELECT url_query('https://x/', decode := 'x');
+----
+Binder Error: url_query: unknown decode 'x'
+
+statement error
+SELECT url_fragment('https://x/', decode := 'x');
+----
+Binder Error: url_fragment: unknown decode 'x'
+
+statement error
+SELECT url_domain('https://x/', decode := 'x');
+----
+Binder Error: url_domain: unknown decode 'x'
+
+# The axis is read as the VARCHAR it will be cast to: an ENUM spelling of a mode is that mode.
+query II
+SELECT url_host('https://xn--e1afmkfd.xn--p1ai/', 'iri'::ENUM ('iri')),
+       url_path('https://x/%7e', decode := 'full'::ENUM ('full'));
+----
+пример.рф	/~
+
+# A placeholder defers the bind to EXECUTE, which reads the mode from the actual value.
+statement ok
+PREPARE decoded_host AS SELECT url_host($1, decode := $2);
+
+query I
+EXECUTE decoded_host('https://xn--e1afmkfd.xn--p1ai/', 'iri');
+----
+пример.рф
+
+statement error
+EXECUTE decoded_host('https://x/', 'typo');
+----
+Binder Error: url_host: unknown decode 'typo'
+
+# The functions whose result has no text to decode do not take the axis.
+statement error
+SELECT url_scheme('https://x/', decode := 'iri');
+----
+Binder Error: No function matches the given name and argument types 'url_scheme(STRING_LITERAL, "decode" := STRING_LITERAL)'
+
+statement error
+SELECT url_port('https://x:81/', decode := 'iri');
+----
+Binder Error: No function matches the given name and argument types 'url_port(STRING_LITERAL, "decode" := STRING_LITERAL)'
+
+statement error
+SELECT query_params('https://x/?a=1', decode := 'iri');
+----
+Binder Error: No function matches the given name and argument types 'query_params(STRING_LITERAL, "decode" := STRING_LITERAL)'
+
+statement error
+SELECT query_param('https://x/?a=1', 'a', decode := 'iri');
+----
+Binder Error: No function matches the given name and argument types 'query_param(STRING_LITERAL, STRING_LITERAL, "decode" := STRING_LITERAL)'

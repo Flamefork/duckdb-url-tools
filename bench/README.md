@@ -97,6 +97,8 @@ missing cell means that stack has no comparable form.
 | `query_param` | `query_param(url, 'utm_source')` | `url_decode(regexp_extract(extract_query_string(url), ...))` | `regexp_extract(...)` |
 | `query_params_all` | `query_params(url, 'last')` | `map(...)` over the `extract_query_parameters` table function | `map_from_entries(...)` over `str_split` |
 | `components` | `url_components(url)` | — | — |
+| `query`, `fragment` | `url_query(url)`, `url_fragment(url)` | — | — |
+| `normalize`, `origin` | `url_normalize(url)`, `url_origin(url)` | — | — |
 | `utm_loose` | `query_params_loose(url, 'last')` | — | `map_concat(...)` over two `regexp_extract`/`str_split` passes |
 | `params_from_string` | `query_params_from_string(qs, '&', 'last')` | — | `map_from_entries(...)` over `str_split` |
 

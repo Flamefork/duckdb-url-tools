@@ -7,13 +7,15 @@
 #include "ankerl/unordered_dense.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <deque>
-#include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -47,10 +49,14 @@ constexpr idx_t NO_INDEX = ~idx_t(0);
 // is resolved at bind time, never per row.
 enum class QueryValuesMode : uint8_t { RAW, FIRST, LAST, ALL };
 
-struct QueryValuesModeName {
+// One value an axis accepts: the name the caller spells and the mode it selects.
+template <class Mode>
+struct ModeName {
 	const char *name;
-	QueryValuesMode mode;
+	Mode mode;
 };
+
+using QueryValuesModeName = ModeName<QueryValuesMode>;
 
 // The modes each axis accepts, in the order its error messages list them. 'raw' is url_components'
 // alone (hand back the query string and parse nothing); 'all' is not available where the result is
@@ -68,15 +74,23 @@ constexpr const char *QUERY_VALUES_PARAMETER = "query_values";
 
 struct ValuesAxis {
 	const char *function_name;
-	const QueryValuesModeName *modes;
-	idx_t mode_count;
+	std::span<const QueryValuesModeName> modes;
 };
 
-constexpr ValuesAxis URL_COMPONENTS_AXIS {"url_components", COMPONENT_MODES, std::size(COMPONENT_MODES)};
-constexpr ValuesAxis QUERY_PARAMS_AXIS {"query_params", MAP_MODES, std::size(MAP_MODES)};
-constexpr ValuesAxis QUERY_PARAMS_FROM_STRING_AXIS {"query_params_from_string", MAP_MODES, std::size(MAP_MODES)};
-constexpr ValuesAxis QUERY_PARAMS_LOOSE_AXIS {"query_params_loose", MAP_MODES, std::size(MAP_MODES)};
-constexpr ValuesAxis QUERY_PARAM_AXIS {"query_param", SCALAR_MODES, std::size(SCALAR_MODES)};
+constexpr ValuesAxis URL_COMPONENTS_AXIS {"url_components", COMPONENT_MODES};
+constexpr ValuesAxis QUERY_PARAMS_AXIS {"query_params", MAP_MODES};
+constexpr ValuesAxis QUERY_PARAMS_FROM_STRING_AXIS {"query_params_from_string", MAP_MODES};
+constexpr ValuesAxis QUERY_PARAMS_LOOSE_AXIS {"query_params_loose", MAP_MODES};
+constexpr ValuesAxis QUERY_PARAM_AXIS {"query_param", SCALAR_MODES};
+
+// How a function that hands back URL text decodes it (docs/adr/0002-analytics-url-model.md): 'whatwg' is the
+// parser's lossless serialization, 'iri' decodes what decodes losslessly (RFC 3987), 'full' decodes every escape.
+enum class DecodeMode : uint8_t { WHATWG, IRI, FULL };
+
+constexpr ModeName<DecodeMode> DECODE_MODES[] = {
+    {"whatwg", DecodeMode::WHATWG}, {"iri", DecodeMode::IRI}, {"full", DecodeMode::FULL}};
+
+constexpr const char *DECODE_PARAMETER = "decode";
 
 // query_params_from_string's pair separator.
 constexpr const char *SEPARATOR_PARAMETER = "sep";
@@ -84,10 +98,14 @@ constexpr const char *SEPARATOR_PARAMETER = "sep";
 // The schemes whose tail after the host is text, not a URL path (docs/adr/0002-analytics-url-model.md).
 constexpr const char *VERBATIM_PATH_SCHEMES_PARAMETER = "verbatim_path_schemes";
 
-// The functions that take it, by name: a bind error names its function.
+// The functions that take an option in their bind, by name: a bind error names its function.
+constexpr char URL_HOST_NAME[] = "url_host";
 constexpr char URL_PATH_NAME[] = "url_path";
 constexpr char URL_QUERY_NAME[] = "url_query";
 constexpr char URL_FRAGMENT_NAME[] = "url_fragment";
+constexpr char URL_DOMAIN_NAME[] = "url_domain";
+constexpr char URL_NORMALIZE_NAME[] = "url_normalize";
+constexpr char URL_ORIGIN_NAME[] = "url_origin";
 
 // Every occurrence of every key, in arrival order; `next` chains the occurrences that share a
 // key. One collection pass therefore serves all three value modes: 'first' and 'last' read the
@@ -114,6 +132,10 @@ struct UrlToolsLocalState {
 	// holds views into these strings while more are still being appended.
 	std::deque<std::string> sanitized;
 	std::string url_buffer;
+	// The decode axis's output, when it differs from the parser's text: a row's value is copied out of it before
+	// the next value is decoded. url_normalize decodes its host apart from the rest of the string.
+	std::string decoded;
+	std::string decoded_host;
 	// url_normalize's last base and its parse. A base repeats down its column — a constant, the page of a run of
 	// links — so it is parsed once per run of equal values, not once per row.
 	std::string base;
@@ -138,45 +160,50 @@ std::string_view StripTrailingChar(std::string_view input, char suffix) {
 	return input;
 }
 
-// The length of the well-formed UTF-8 sequence that starts at `pos`, or 0 when the byte there does
-// not start one: a stray continuation byte, a lead byte the rest of the input cannot complete, an
-// overlong encoding, a surrogate, a code point past U+10FFFF.
-idx_t WellFormedSequenceLength(std::string_view value, idx_t pos) {
-	uint32_t lead = static_cast<uint8_t>(value[pos]);
+struct Utf8Sequence {
 	idx_t length;
 	uint32_t code_point;
-	uint32_t overlong_mask;
+};
+
+idx_t Utf8SequenceLength(uint8_t lead) {
 	if (lead < 0x80U) {
 		return 1;
-	} else if ((lead & 0xE0U) == 0xC0U) {
-		length = 2;
-		code_point = lead & 0x1FU;
-		overlong_mask = 0x000780U;
-	} else if ((lead & 0xF0U) == 0xE0U) {
-		length = 3;
-		code_point = lead & 0x0FU;
-		overlong_mask = 0x00F800U;
-	} else if ((lead & 0xF8U) == 0xF0U) {
-		length = 4;
-		code_point = lead & 0x07U;
-		overlong_mask = 0x1F0000U;
-	} else {
+	}
+	if (lead < 0xC2U || lead > 0xF4U) {
 		return 0;
 	}
-	if (value.size() - pos < length) {
-		return 0;
+	if (lead < 0xE0U) {
+		return 2;
 	}
+	return lead < 0xF0U ? 3 : 4;
+}
+
+// The well-formed UTF-8 sequence that starts at `pos`, or length 0 when the byte there does not start
+// one: a stray continuation byte, a lead byte the rest of the input cannot complete, an overlong
+// encoding, a surrogate, a code point past U+10FFFF.
+Utf8Sequence ReadUtf8Sequence(std::string_view value, idx_t pos) {
+	auto lead = static_cast<uint8_t>(value[pos]);
+	auto length = Utf8SequenceLength(lead);
+	if (length == 1) {
+		return {1, lead};
+	}
+	if (length == 0 || value.size() - pos < length) {
+		return {0, 0};
+	}
+	uint32_t code_point = lead & (0x7FU >> length);
 	for (idx_t index = 1; index < length; index++) {
 		uint32_t continuation = static_cast<uint8_t>(value[pos + index]);
 		if ((continuation & 0xC0U) != 0x80U) {
-			return 0;
+			return {0, 0};
 		}
 		code_point = (code_point << 6U) | (continuation & 0x3FU);
 	}
-	if ((code_point & overlong_mask) == 0 || code_point > 0x10FFFFU || (code_point & 0x1FFF800U) == 0xD800U) {
-		return 0;
+	constexpr uint32_t MIN_CODE_POINT[] = {0, 0, 0x80U, 0x800U, 0x10000U};
+	if (code_point < MIN_CODE_POINT[length] || code_point > 0x10FFFFU ||
+	    (code_point >= 0xD800U && code_point <= 0xDFFFU)) {
+		return {0, 0};
 	}
-	return length;
+	return {length, code_point};
 }
 
 bool IsWellFormedUtf8(std::string_view value) {
@@ -186,7 +213,7 @@ bool IsWellFormedUtf8(std::string_view value) {
 		pos++;
 	}
 	while (pos < value.size()) {
-		auto length = WellFormedSequenceLength(value, pos);
+		auto length = ReadUtf8Sequence(value, pos).length;
 		if (length == 0) {
 			return false;
 		}
@@ -203,7 +230,7 @@ std::string UrlToolsSanitizeUtf8(std::string_view value) {
 	out.reserve(value.size());
 	idx_t pos = 0;
 	while (pos < value.size()) {
-		auto length = WellFormedSequenceLength(value, pos);
+		auto length = ReadUtf8Sequence(value, pos).length;
 		if (length == 0) {
 			out.append("\xEF\xBF\xBD");
 			pos++;
@@ -649,25 +676,11 @@ std::optional<std::string_view> VerbatimPathField(const ada::url_aggregator &url
 	return NullIfEmpty(raw.substr(tail));
 }
 
-std::optional<std::string_view> UrlPathField(const UrlRow &row) {
-	if (row.verbatim) {
-		return VerbatimPathField(row.url, row.raw);
-	}
-	return NullIfEmpty(row.url.get_pathname());
-}
-
 std::optional<std::string_view> UrlQueryField(const UrlRow &row) {
 	if (row.verbatim) {
 		return std::nullopt;
 	}
 	return NullIfEmpty(StripLeadingChar(row.url.get_search(), '?'));
-}
-
-std::optional<std::string_view> UrlFragmentField(const UrlRow &row) {
-	if (row.verbatim) {
-		return std::nullopt;
-	}
-	return NullIfEmpty(StripLeadingChar(row.url.get_hash(), '#'));
 }
 
 // ada normalizes the port away when it equals the scheme's default (WHATWG), and reports what is
@@ -680,6 +693,290 @@ std::optional<uint16_t> UrlPortField(const UrlRow &row) {
 	uint16_t value = 0;
 	std::from_chars(port.data(), port.data() + port.size(), value);
 	return value;
+}
+
+// The parser emits ASCII URL components. 'iri' also escapes literals that WHATWG permits but IRI syntax
+// forbids in the component. When decoding leaves a value unchanged, the caller can keep its original view.
+
+// The byte a "%XX" escape at `pos` stands for, or nullopt when no escape starts there: a '%' without two hex
+// digits after it is a plain character.
+std::optional<uint8_t> EscapedByte(std::string_view text, idx_t pos) {
+	if (pos + 3 > text.size() || text[pos] != '%') {
+		return std::nullopt;
+	}
+	auto digits = text.data() + pos + 1;
+	uint8_t byte = 0;
+	auto result = std::from_chars(digits, digits + 2, byte, 16);
+	if (result.ec != std::errc {} || result.ptr != digits + 2) {
+		return std::nullopt;
+	}
+	return byte;
+}
+
+// RFC 3986 unreserved: an escape of it means the character itself (§6.2.2.2).
+constexpr bool IsUnreservedAscii(uint8_t byte) {
+	return (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') ||
+	       byte == '-' || byte == '.' || byte == '_' || byte == '~';
+}
+
+enum class IriComponent : uint8_t { HOST, USERINFO, PATH, QUERY, FRAGMENT };
+
+constexpr auto IriAsciiLiterals(std::string_view extra) {
+	std::array<bool, 128> allowed {};
+	for (uint8_t byte = 0; byte < allowed.size(); byte++) {
+		allowed[byte] = IsUnreservedAscii(byte);
+	}
+	for (auto ch : std::string_view("!$&'()*+,;=")) {
+		allowed[static_cast<uint8_t>(ch)] = true;
+	}
+	for (auto ch : extra) {
+		allowed[static_cast<uint8_t>(ch)] = true;
+	}
+	return allowed;
+}
+
+// RFC 3987 §2.2. A '%' always needs inspection, including in otherwise valid IRI text.
+constexpr std::array IRI_ASCII_LITERALS {
+    IriAsciiLiterals(""),     IriAsciiLiterals(":"),    IriAsciiLiterals(":@/"),
+    IriAsciiLiterals(":@/?"), IriAsciiLiterals(":@/?"),
+};
+
+// RFC 3987 §2.2 allows ucschar and, in a query, iprivate. Keep Unicode Bidi_Control escaped to cover
+// the controls added since §4.1. C1 controls lie below ucschar, noncharacters between and at the ends
+// of its ranges.
+bool IsIriCharacter(uint32_t code_point, bool query) {
+	if (code_point == 0x061CU || (code_point >= 0x200EU && code_point <= 0x200FU) ||
+	    (code_point >= 0x202AU && code_point <= 0x202EU) || (code_point >= 0x2066U && code_point <= 0x2069U)) {
+		return false;
+	}
+	if (code_point < 0xA0U) {
+		return false;
+	}
+	if (code_point <= 0xD7FFU) {
+		return true;
+	}
+	if (code_point >= 0xE000U && code_point <= 0xF8FFU) {
+		return query;
+	}
+	if (code_point < 0x10000U) {
+		return (code_point >= 0xF900U && code_point <= 0xFDCFU) || (code_point >= 0xFDF0U && code_point <= 0xFFEFU);
+	}
+	if ((code_point & 0xFFFFU) > 0xFFFDU) {
+		return false;
+	}
+	if (code_point >= 0xF0000U) {
+		return query;
+	}
+	return code_point < 0xE0000U || code_point >= 0xE1000U;
+}
+
+std::array<char, 3> UppercaseEscape(uint8_t byte) {
+	constexpr std::string_view HEX_DIGITS = "0123456789ABCDEF";
+	return {'%', HEX_DIGITS[byte >> 4U], HEX_DIGITS[byte & 0xFU]};
+}
+
+// RFC 3986 §6.2.2 normalizes escapes and RFC 3987 §3.2 decodes the Unicode an IRI may carry.
+// Append only if a byte changes. The caller can otherwise use the original text directly.
+bool AppendIriDecoded(std::string &out, std::string_view text, IriComponent component) {
+	const auto &allowed = IRI_ASCII_LITERALS[static_cast<uint8_t>(component)];
+	idx_t copied_until = 0;
+	auto replace = [&](idx_t pos, idx_t length, std::string_view replacement) {
+		out.append(text.substr(copied_until, pos - copied_until));
+		out.append(replacement);
+		copied_until = pos + length;
+	};
+	for (idx_t pos = 0; pos < text.size();) {
+		auto literal = static_cast<uint8_t>(text[pos]);
+		if (literal >= allowed.size() || allowed[literal]) {
+			pos++;
+			continue;
+		}
+		auto byte = EscapedByte(text, pos);
+		if (byte && IsUnreservedAscii(*byte)) {
+			auto ch = static_cast<char>(*byte);
+			replace(pos, 3, {&ch, 1});
+			pos += 3;
+			continue;
+		}
+		if (byte && *byte >= 0x80U) {
+			// A broken sequence consumes just its lead escape.
+			char bytes[4] = {static_cast<char>(*byte)};
+			auto length = Utf8SequenceLength(*byte);
+			idx_t count = 1;
+			for (; count < length; count++) {
+				auto next_byte = EscapedByte(text, pos + 3 * count);
+				if (!next_byte || (*next_byte & 0xC0U) != 0x80U) {
+					break;
+				}
+				bytes[count] = static_cast<char>(*next_byte);
+			}
+			if (count == length) {
+				auto sequence = ReadUtf8Sequence(std::string_view(bytes, count), 0);
+				if (sequence.length != 0 && IsIriCharacter(sequence.code_point, component == IriComponent::QUERY)) {
+					replace(pos, 3 * sequence.length, {bytes, sequence.length});
+					pos += 3 * sequence.length;
+					continue;
+				}
+			}
+		}
+		idx_t length = byte ? 3 : 1;
+		auto escape = UppercaseEscape(byte.value_or(literal));
+		std::string_view replacement(escape.data(), escape.size());
+		if (text.substr(pos, length) != replacement) {
+			replace(pos, length, replacement);
+		}
+		pos += length;
+	}
+	if (copied_until == 0) {
+		return false;
+	}
+	out.append(text.substr(copied_until));
+	return true;
+}
+
+// 'full' turns escapes into arbitrary bytes, and a VARCHAR carries only UTF-8: the bytes that do not form it
+// are repaired as a parameter value's are.
+void AppendFullDecoded(std::string &out, std::string_view text, idx_t first_percent) {
+	auto decoded = ada::unicode::percent_decode(text, first_percent);
+	if (IsWellFormedUtf8(decoded)) {
+		out.append(decoded);
+	} else {
+		out.append(UrlToolsSanitizeUtf8(decoded));
+	}
+}
+
+std::string_view DecodeText(std::string_view text, DecodeMode decode, IriComponent component, std::string &buffer) {
+	if (decode == DecodeMode::WHATWG) {
+		return text;
+	}
+	if (decode == DecodeMode::IRI) {
+		buffer.clear();
+		if (AppendIriDecoded(buffer, text, component)) {
+			return buffer;
+		}
+		return text;
+	}
+	auto first_percent = text.find('%');
+	if (first_percent == std::string_view::npos) {
+		return text;
+	}
+	buffer.clear();
+	AppendFullDecoded(buffer, text, first_percent);
+	return buffer;
+}
+
+// An IPv6 literal is bracketed in the parser's hostname and in a serialized origin. IPv4 digits and dots
+// already pass the reg-name grammar. A special scheme's domain goes through UTS #46 ToUnicode first.
+// url_domain selects a suffix by its offset in the ASCII hostname, but IDNA still validates the whole domain.
+std::string_view DecodeHostText(std::string_view host, bool special, DecodeMode decode, std::string &buffer,
+                                size_t suffix_start = 0) {
+	auto text = host.substr(suffix_start);
+	if (decode == DecodeMode::WHATWG || (decode == DecodeMode::IRI && host.starts_with('['))) {
+		return text;
+	}
+	if (!special) {
+		return DecodeText(text, decode, IriComponent::HOST, buffer);
+	}
+	// Ada keeps failed labels verbatim. Reverse the conversion on the whole candidate: when it contains
+	// Unicode, ToASCII validates even the leftover ACE labels and checks all labels in their bidi context.
+	// WHATWG's domain to Unicode keeps the entire ASCII domain if the conversion cannot round-trip.
+	if (text.find("xn--") != std::string_view::npos && ada::idna::to_unicode(host, buffer) && buffer != host &&
+	    buffer.size() <= ada::idna::max_domain_input_bytes && ada::idna::to_ascii(buffer) == host) {
+		auto unicode = std::string_view(buffer);
+		// The successful round-trip preserves label boundaries, even when their byte offsets change.
+		auto prefix = host.substr(0, suffix_start);
+		for (auto labels = std::count(prefix.begin(), prefix.end(), '.'); labels > 0; labels--) {
+			unicode.remove_prefix(unicode.find('.') + 1);
+		}
+		if (decode == DecodeMode::IRI) {
+			std::string escaped_host;
+			if (AppendIriDecoded(escaped_host, unicode, IriComponent::HOST)) {
+				buffer.swap(escaped_host);
+				return buffer;
+			}
+		}
+		return unicode;
+	}
+	return decode == DecodeMode::IRI ? DecodeText(text, decode, IriComponent::HOST, buffer) : text;
+}
+
+// The accessors and url_components read each field with the same decoding rules.
+std::optional<std::string_view> UrlHostTextField(const UrlRow &row, DecodeMode decode, std::string &buffer) {
+	auto host = UrlHostField(row);
+	return host ? std::optional {DecodeHostText(*host, row.url.is_special(), decode, buffer)} : std::nullopt;
+}
+
+std::optional<std::string_view> UrlPathTextField(const UrlRow &row, DecodeMode decode, std::string &buffer) {
+	// A verbatim tail is text, so the axis leaves it as the caller wrote it.
+	if (row.verbatim) {
+		return VerbatimPathField(row.url, row.raw);
+	}
+	return NullIfEmpty(DecodeText(row.url.get_pathname(), decode, IriComponent::PATH, buffer));
+}
+
+std::optional<std::string_view> UrlQueryTextField(const UrlRow &row, DecodeMode decode, std::string &buffer) {
+	auto query = UrlQueryField(row);
+	return query ? std::optional {DecodeText(*query, decode, IriComponent::QUERY, buffer)} : std::nullopt;
+}
+
+std::optional<std::string_view> UrlFragmentTextField(const UrlRow &row, DecodeMode decode, std::string &buffer) {
+	if (row.verbatim) {
+		return std::nullopt;
+	}
+	auto fragment = StripLeadingChar(row.url.get_hash(), '#');
+	return NullIfEmpty(DecodeText(fragment, decode, IriComponent::FRAGMENT, buffer));
+}
+
+// Use the parser's component offsets to keep the delimiters in its serialization separate from the text
+// they enclose. On 'full', decoding the enclosed text can still introduce a delimiter.
+std::string_view DecodeHref(const ada::url_aggregator &url, DecodeMode decode, UrlToolsLocalState &local_state) {
+	auto href = url.get_href();
+	if (decode == DecodeMode::WHATWG) {
+		return href;
+	}
+	const auto &components = url.get_components();
+	auto fragment_start = components.hash_start == ada::url_components::omitted ? href.size() : components.hash_start;
+	auto query_start =
+	    components.search_start == ada::url_components::omitted ? fragment_start : components.search_start;
+	auto &out = local_state.decoded;
+	out.clear();
+	auto append_part = [&](std::string_view part, IriComponent component) {
+		if (decode == DecodeMode::IRI) {
+			if (AppendIriDecoded(out, part, component)) {
+				return;
+			}
+		} else if (auto first_percent = part.find('%'); first_percent != std::string_view::npos) {
+			AppendFullDecoded(out, part, first_percent);
+			return;
+		}
+		out.append(part);
+	};
+	idx_t after_host = 0;
+	if (url.has_hostname()) {
+		auto host = url.get_hostname();
+		// Ada's host_start points at the '@' separator when credentials are present.
+		if (host.data() != href.data() + components.host_start) {
+			auto userinfo_start = components.protocol_end + 2;
+			out.append(href.substr(0, userinfo_start));
+			append_part(href.substr(userinfo_start, components.host_start - userinfo_start), IriComponent::USERINFO);
+			out.push_back('@');
+		} else {
+			out.append(href.substr(0, components.host_start));
+		}
+		out.append(DecodeHostText(host, url.is_special(), decode, local_state.decoded_host));
+		after_host = components.host_end;
+	}
+	out.append(href.substr(after_host, components.pathname_start - after_host));
+	append_part(href.substr(components.pathname_start, query_start - components.pathname_start), IriComponent::PATH);
+	if (query_start < fragment_start) {
+		out.push_back('?');
+		append_part(href.substr(query_start + 1, fragment_start - query_start - 1), IriComponent::QUERY);
+	}
+	if (fragment_start < href.size()) {
+		out.push_back('#');
+		append_part(href.substr(fragment_start + 1), IriComponent::FRAGMENT);
+	}
+	return out;
 }
 
 // A bind error the caller made. The code makes DuckDB report it as its own Binder Error, as it
@@ -701,13 +998,15 @@ std::string UrlComponentsTypeName(QueryValuesMode mode) {
 	return "STRUCT(scheme VARCHAR, host VARCHAR, port USMALLINT, path VARCHAR, " + query_field + ", fragment VARCHAR)";
 }
 
-std::string ValuesAxisModeList(const ValuesAxis &axis) {
-	std::string names;
-	for (idx_t index = 0; index < axis.mode_count; index++) {
+// "one of 'raw', 'first'": what an axis accepts, in the order its table lists it.
+template <class Mode>
+std::string ExpectedModes(std::span<const ModeName<Mode>> modes) {
+	std::string names = "one of ";
+	for (idx_t index = 0; index < modes.size(); index++) {
 		if (index > 0) {
 			names += ", ";
 		}
-		names += "'" + std::string(axis.modes[index].name) + "'";
+		names += "'" + std::string(modes[index].name) + "'";
 	}
 	return names;
 }
@@ -784,23 +1083,32 @@ std::vector<std::string> BindVerbatimPathSchemes(FunctionBindInput &input, const
 	return schemes;
 }
 
-std::string BindValuesAxisArgument(FunctionBindInput &input, const ValuesAxis &axis) {
-	return BindConstantStringArgument(input, axis.function_name, QUERY_VALUES_PARAMETER,
-	                                  "one of " + ValuesAxisModeList(axis));
-}
-
-QueryValuesMode LookupQueryValuesMode(const std::string &name, const ValuesAxis &axis) {
-	for (idx_t index = 0; index < axis.mode_count; index++) {
-		if (name == axis.modes[index].name) {
-			return axis.modes[index].mode;
+template <class Mode>
+Mode LookupMode(const std::string &name, const char *function_name, const char *parameter_name,
+                std::span<const ModeName<Mode>> modes) {
+	for (const auto &mode : modes) {
+		if (name == mode.name) {
+			return mode.mode;
 		}
 	}
-	ThrowBinderError(std::string(axis.function_name) + ": unknown " + QUERY_VALUES_PARAMETER + " '" + name +
-	                 "', expected one of " + ValuesAxisModeList(axis));
+	ThrowBinderError(std::string(function_name) + ": unknown " + parameter_name + " '" + name + "', expected " +
+	                 ExpectedModes(modes));
+}
+
+template <class Mode>
+Mode BindMode(FunctionBindInput &input, const char *function_name, const char *parameter_name,
+              std::span<const ModeName<Mode>> modes) {
+	auto name = BindConstantStringArgument(input, function_name, parameter_name, ExpectedModes(modes));
+	return LookupMode(name, function_name, parameter_name, modes);
 }
 
 QueryValuesMode BindQueryValuesMode(FunctionBindInput &input, const ValuesAxis &axis) {
-	return LookupQueryValuesMode(BindValuesAxisArgument(input, axis), axis);
+	return BindMode(input, axis.function_name, QUERY_VALUES_PARAMETER, axis.modes);
+}
+
+// The decode axis selects no result type, so only the bind pass reads it.
+DecodeMode BindDecodeMode(FunctionBindInput &input, const char *function_name) {
+	return BindMode(input, function_name, DECODE_PARAMETER, std::span<const ModeName<DecodeMode>>(DECODE_MODES));
 }
 
 struct QueryValuesBindData {
@@ -833,23 +1141,39 @@ void BindQueryValues(ScalarFunction::BindInput &input) {
 struct UrlComponentsBindData {
 	QueryValuesMode mode;
 	std::vector<std::string> verbatim_path_schemes;
+	DecodeMode decode;
 
 	bool operator==(const UrlComponentsBindData &other) const {
-		return mode == other.mode && verbatim_path_schemes == other.verbatim_path_schemes;
+		return mode == other.mode && verbatim_path_schemes == other.verbatim_path_schemes && decode == other.decode;
 	}
 };
 
 void BindUrlComponents(ScalarFunction::BindInput &input) {
 	const auto &axis = URL_COMPONENTS_AXIS;
-	input.SetBindData<UrlComponentsBindData>(
-	    UrlComponentsBindData {BindQueryValuesMode(input, axis), BindVerbatimPathSchemes(input, axis.function_name)});
+	input.SetBindData<UrlComponentsBindData>(UrlComponentsBindData {BindQueryValuesMode(input, axis),
+	                                                                BindVerbatimPathSchemes(input, axis.function_name),
+	                                                                BindDecodeMode(input, axis.function_name)});
 }
 
-// The bind data of the tail accessors is the list itself: a vector compares as the engine needs.
+// The options of a function that hands back one piece of URL text. Only the accessors of the tail after the host
+// take verbatim_path_schemes; the others keep the list empty.
+struct UrlTextBindData {
+	std::vector<std::string> verbatim_path_schemes;
+	DecodeMode decode;
+
+	bool operator==(const UrlTextBindData &other) const {
+		return verbatim_path_schemes == other.verbatim_path_schemes && decode == other.decode;
+	}
+};
+
 // The function's name is a template argument because it names the caller's errors.
 template <const char *FUNCTION_NAME>
-void BindVerbatimPathSchemesOnly(ScalarFunction::BindInput &input) {
-	input.SetBindData<std::vector<std::string>>(BindVerbatimPathSchemes(input, FUNCTION_NAME));
+void BindUrlText(ScalarFunction::BindInput &input) {
+	std::vector<std::string> schemes;
+	if (input.FindArg(VERBATIM_PATH_SCHEMES_PARAMETER)) {
+		schemes = BindVerbatimPathSchemes(input, FUNCTION_NAME);
+	}
+	input.SetBindData<UrlTextBindData>(UrlTextBindData {std::move(schemes), BindDecodeMode(input, FUNCTION_NAME)});
 }
 
 struct QueryParamsFromStringBindData {
@@ -875,26 +1199,30 @@ void BindQueryParamsFromString(ScalarFunction::BindInput &input) {
 }
 
 void BindQueryParam(ScalarFunction::BindInput &input) {
-	auto name = BindValuesAxisArgument(input, QUERY_PARAM_AXIS);
+	const auto &axis = QUERY_PARAM_AXIS;
+	auto name =
+	    BindConstantStringArgument(input, axis.function_name, QUERY_VALUES_PARAMETER, ExpectedModes(axis.modes));
 	// 'all' is a legal mode on every map-returning function; a scalar result cannot carry a list, so
 	// name the function that hands one back rather than only listing what is allowed here.
 	if (name == "all") {
 		ThrowBinderError("query_param: query_values 'all' has no scalar result, use query_params(url, 'all')");
 	}
-	input.SetBindData<QueryValuesBindData>(QueryValuesBindData {LookupQueryValuesMode(name, QUERY_PARAM_AXIS)});
+	input.SetBindData<QueryValuesBindData>(
+	    QueryValuesBindData {LookupMode(name, axis.function_name, QUERY_VALUES_PARAMETER, axis.modes)});
 }
 
 std::string_view VarcharArgument(const VectorView &view, idx_t row) {
 	return view.Data<varchar_t>()[view.SelAt(row)].view();
 }
 
-// url_components(url [, query_values [, verbatim_path_schemes]]) -> STRUCT(scheme, host, port, path, query VARCHAR |
-// query_params MAP, fragment). Total over arbitrary input: unparseable values yield a NULL row instead of an error, so
-// one junk value cannot fail a whole scan.
+// url_components(url [, query_values [, verbatim_path_schemes [, decode]]]) -> STRUCT(scheme, host, port, path, query
+// VARCHAR | query_params MAP, fragment). Total over arbitrary input: unparseable values yield a NULL row instead of an
+// error, so one junk value cannot fail a whole scan.
 void UrlComponentsScalarFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
 	auto &bind_data = input.GetBindData<UrlComponentsBindData>();
 	auto mode = bind_data.mode;
+	auto decode = bind_data.decode;
 	auto urls = input.GetArg(0).GetView();
 	auto count = input.GetRowCount();
 	auto result = input.GetResult();
@@ -947,9 +1275,10 @@ void UrlComponentsScalarFun(ScalarFunction::ExecInput &input) {
 		auto scheme_text = UrlSchemeField(url);
 		url.verbatim = IsVerbatimPathScheme(bind_data.verbatim_path_schemes, scheme_text);
 
+		// Each field is copied into the result before the next one is decoded into the same buffer.
 		row_validity.SetValid(row);
 		scheme.Write(row, scheme_text);
-		host.Write(row, UrlHostField(url));
+		host.Write(row, UrlHostTextField(url, decode, local_state.decoded));
 		auto port = UrlPortField(url);
 		if (port) {
 			ports[row] = *port;
@@ -957,14 +1286,15 @@ void UrlComponentsScalarFun(ScalarFunction::ExecInput &input) {
 		} else {
 			port_validity.SetInvalid(row);
 		}
-		path.Write(row, UrlPathField(url));
-		auto query_text = UrlQueryField(url);
+		path.Write(row, UrlPathTextField(url, decode, local_state.decoded));
+		// The parameters decode as form values whatever the axis: it spells the text of the URL, not the map.
 		if (query) {
-			query->Write(row, query_text);
+			query->Write(row, UrlQueryTextField(url, decode, local_state.decoded));
 		} else {
+			auto query_text = UrlQueryField(url);
 			UrlToolsWriteQueryParamsMap(*query_params, row, query_text.value_or(std::string_view()), "&", local_state);
 		}
-		fragment.Write(row, UrlFragmentField(url));
+		fragment.Write(row, UrlFragmentTextField(url, decode, local_state.decoded));
 	}
 
 	if (query_params) {
@@ -1078,15 +1408,16 @@ void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
 // url_scheme / url_host / url_path / url_query / url_fragment (url) -> one component of the URL.
 // What they do NOT do is why they exist: one parse, one field read, no query parsing, no map, no
 // struct — the cost of url_components(url, 'raw') without the five fields the caller did not ask for.
-// Each equals that struct's field on every input because both read it through the same function.
-// The accessors of the tail after the host also take verbatim_path_schemes, which their bind reads
-// into the bind data; the executor is handed only the url column.
-template <UrlStringField GetField, bool TAKES_VERBATIM_PATH_SCHEMES>
+// Each equals that struct's field on every input because both read and decode it through the same
+// functions. All but url_scheme take options, which their bind reads into the bind data; the executor
+// is handed only the url column.
+template <auto GetField>
 void UrlStringAccessorFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
-	const std::vector<std::string> *schemes = nullptr;
-	if constexpr (TAKES_VERBATIM_PATH_SCHEMES) {
-		schemes = &input.GetBindData<std::vector<std::string>>();
+	constexpr bool takes_decode = !std::is_same_v<decltype(GetField), UrlStringField>;
+	const UrlTextBindData *bind_data = nullptr;
+	if constexpr (takes_decode) {
+		bind_data = &input.GetBindData<UrlTextBindData>();
 	}
 	auto result = input.GetResult();
 	auto heap = result.GetHeap();
@@ -1097,14 +1428,16 @@ void UrlStringAccessorFun(ScalarFunction::ExecInput &input) {
 			    return std::nullopt;
 		    }
 		    UrlRow row {*parsed.url, parsed.relative, url.view()};
-		    if (schemes && !schemes->empty()) {
-			    row.verbatim = IsVerbatimPathScheme(*schemes, UrlSchemeField(row));
+		    std::optional<std::string_view> field;
+		    if constexpr (takes_decode) {
+			    if (!bind_data->verbatim_path_schemes.empty()) {
+				    row.verbatim = IsVerbatimPathScheme(bind_data->verbatim_path_schemes, UrlSchemeField(row));
+			    }
+			    field = GetField(row, bind_data->decode, local_state.decoded);
+		    } else {
+			    field = GetField(row);
 		    }
-		    auto field = GetField(row);
-		    if (!field) {
-			    return std::nullopt;
-		    }
-		    return heap.AddStringUnsafe(*field);
+		    return field ? std::optional {heap.AddStringUnsafe(*field)} : std::nullopt;
 	    });
 }
 
@@ -1125,24 +1458,30 @@ void UrlPortScalarFun(ScalarFunction::ExecInput &input) {
 // url_domain(url) -> the registrable domain of the URL's host (eTLD+1), the unit "one site" is
 // counted in: every host under m.ozon.ru and ozon.ru answers ozon.ru. NULL where no such unit
 // exists — an IP literal, a host that IS a public suffix, a single label, a URL that does not parse.
-// The host is the parser's serialization, so an IDN host answers in punycode, the form it stores in.
+// The domain is looked up in the parser's serialization of the host — an IDN host in punycode, the
+// form the list matches — and only then spelled as the decode axis asks, by its scheme's host rule.
 void UrlDomainScalarFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
-	auto heap = input.GetResult().GetHeap();
+	auto decode = input.GetBindData<UrlTextBindData>().decode;
+	auto result = input.GetResult();
+	auto heap = result.GetHeap();
 	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t>(
-	    input, [&](const varchar_t &url) -> std::optional<varchar_t> {
+	    input.GetArg(0), result, input.GetRowCount(), [&](const varchar_t &url) -> std::optional<varchar_t> {
 		    auto parsed = UrlToolsParseInput(url.view(), local_state);
 		    // An address is not a name: there is no suffix to look up and no site to group by. The
 		    // parser has already classified the host, so nothing is re-derived from its text here.
 		    if (!parsed.url || parsed.url->host_type != ada::url_host_type::DEFAULT) {
 			    return std::nullopt;
 		    }
-		    auto host = UrlHostField(UrlRow {*parsed.url, parsed.relative, url.view()});
+		    UrlRow row {*parsed.url, parsed.relative, url.view()};
+		    auto host = UrlHostField(row);
 		    auto domain = host ? duckdb::UrlToolsRegistrableDomain(*host) : std::nullopt;
 		    if (!domain) {
 			    return std::nullopt;
 		    }
-		    return heap.AddStringUnsafe(*domain);
+		    auto domain_start = static_cast<size_t>(domain->data() - host->data());
+		    return heap.AddStringUnsafe(
+		        DecodeHostText(*host, row.url.is_special(), decode, local_state.decoded, domain_start));
 	    });
 }
 
@@ -1160,18 +1499,21 @@ ada::result<ada::url_aggregator> UrlToolsParseAgainstBase(std::string_view url, 
 	return ada::parse<ada::url_aggregator>(url, &*base_url);
 }
 
-// url_normalize(url [, base]) -> the WHATWG serialization of the URL, resolved against the base when there
+// url_normalize(url [, base [, decode]]) -> the WHATWG serialization of the URL, resolved against the base when there
 // is one (docs/adr/0002-analytics-url-model.md). A NULL base is no base: the optional argument is one
 // signature's parameter with a NULL default, so an omitted base and a NULL one are the same call. Without a
 // base a relative input normalizes as the path UrlToolsParseInput reads it as; with one, the base is a
 // WHATWG base URL — absolute, so a relative base does not parse and the row is NULL. An empty query or
 // fragment is no component, as everywhere in the extension, so its '?' or '#' is dropped, the way the
-// WHATWG setters drop it.
+// WHATWG setters drop it. The decode axis spells the serialization part by part (DecodeHref).
 void UrlNormalizeScalarFun(ScalarFunction::ExecInput &input) {
 	auto &local_state = input.GetInitData<UrlToolsLocalState>();
-	auto heap = input.GetResult().GetHeap();
+	auto decode = input.GetBindData<UrlTextBindData>().decode;
+	auto result = input.GetResult();
+	auto heap = result.GetHeap();
 	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t, std::optional<varchar_t>>(
-	    input, [&](const varchar_t &url, const std::optional<varchar_t> &base) -> std::optional<varchar_t> {
+	    input.GetArg(0), input.GetArg(1), result, input.GetRowCount(),
+	    [&](const varchar_t &url, const std::optional<varchar_t> &base) -> std::optional<varchar_t> {
 		    auto parsed =
 		        base ? UrlToolsParsedInput {UrlToolsParseAgainstBase(url.view(), base->view(), local_state), false}
 		             : UrlToolsParseInput(url.view(), local_state);
@@ -1184,7 +1526,8 @@ void UrlNormalizeScalarFun(ScalarFunction::ExecInput &input) {
 		    if (parsed.url->has_hash() && parsed.url->get_hash().empty()) {
 			    parsed.url->set_hash("");
 		    }
-		    auto href = parsed.url->get_href();
+		    // The placeholder scheme has no escape, so it leads the decoded string as it leads the serialization.
+		    auto href = DecodeHref(*parsed.url, decode, local_state);
 		    if (parsed.relative) {
 			    href.remove_prefix(RELATIVE_PLACEHOLDER.size());
 		    }
@@ -1192,14 +1535,20 @@ void UrlNormalizeScalarFun(ScalarFunction::ExecInput &input) {
 	    });
 }
 
-// url_origin(url) -> the WHATWG origin, scheme://host[:port]. ada spells an opaque origin — a non-special
+// url_origin(url [, decode]) -> the WHATWG origin, scheme://host[:port]. ada spells an opaque origin — a non-special
 // scheme other than blob over http or https, whose origin is the origin of the URL inside it; file; data — as
 // the string "null"; the extension answers NULL there. A relative input has no origin, so it is parsed as
 // WHATWG parses it, without UrlToolsParseInput's path reading: with no scheme and no base, it does not parse.
+//
+// An origin that is not opaque has a special scheme — blob's is the http or https URL inside it — so its host
+// is a special host, and nothing else in it can carry an escape: the decode axis changes only the host.
 void UrlOriginScalarFun(ScalarFunction::ExecInput &input) {
-	auto heap = input.GetResult().GetHeap();
+	auto &local_state = input.GetInitData<UrlToolsLocalState>();
+	auto decode = input.GetBindData<UrlTextBindData>().decode;
+	auto result = input.GetResult();
+	auto heap = result.GetHeap();
 	ScalarExecutor::Execute<std::optional<varchar_t>, varchar_t>(
-	    input, [&](const varchar_t &url) -> std::optional<varchar_t> {
+	    input.GetArg(0), result, input.GetRowCount(), [&](const varchar_t &url) -> std::optional<varchar_t> {
 		    auto parsed = ada::parse<ada::url_aggregator>(url.view());
 		    if (!parsed) {
 			    return std::nullopt;
@@ -1208,6 +1557,17 @@ void UrlOriginScalarFun(ScalarFunction::ExecInput &input) {
 		    if (origin == "null") {
 			    return std::nullopt;
 		    }
+		    if (decode == DecodeMode::WHATWG) {
+			    return heap.AddStringUnsafe(origin);
+		    }
+		    // scheme://host[:port], where an IPv6 host is bracketed and carries the only other ':'.
+		    auto host_start = origin.find("://") + 3;
+		    auto host_end = origin[host_start] == '[' ? origin.find(']', host_start) + 1 : origin.find(':', host_start);
+		    auto host = std::string_view(origin).substr(host_start, host_end - host_start);
+		    auto decoded_host = DecodeHostText(host, true, decode, local_state.decoded);
+		    if (decoded_host.data() != host.data()) {
+			    origin.replace(host_start, host.size(), decoded_host);
+		    }
 		    return heap.AddStringUnsafe(origin);
 	    });
 }
@@ -1215,19 +1575,14 @@ void UrlOriginScalarFun(ScalarFunction::ExecInput &input) {
 // Every function is total over its input — junk yields NULL or an empty map, never an error — so it
 // is declared infallible, which lets DuckDB evaluate it once per storage dictionary value instead of
 // once per row; the caller's errors are all raised at bind. Same input, same answer: consistent.
-ScalarFunction UrlToolsStatelessFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
+// Every function keeps a local state: its parse buffers, its query collection, its decode buffers.
+ScalarFunction UrlToolsFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
 	auto function = ScalarFunction::Create(factory);
 	function.SetName(name)
 	    .SetExecCallback(exec)
 	    .SetStability(FunctionStability::CONSISTENT)
-	    .SetFallibility(FunctionFallibility::INFALLIBLE);
-	return function;
-}
-
-// A function that reads its input through UrlToolsParseInput or collects query parameters keeps a local state.
-ScalarFunction UrlToolsFunction(Factory &factory, const char *name, ScalarFunction::ExecCallback exec) {
-	auto function = UrlToolsStatelessFunction(factory, name, exec);
-	function.SetInitCallback(UrlToolsInitLocalState);
+	    .SetFallibility(FunctionFallibility::INFALLIBLE)
+	    .SetInitCallback(UrlToolsInitLocalState);
 	return function;
 }
 
@@ -1252,6 +1607,9 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	// resolve-types callback names the real one.
 	auto varchar_list = factory.ParseType("VARCHAR[]");
 	auto no_schemes = Value::CreateList(factory, varchar);
+	// The decode axis is the last parameter of every function that hands back URL text, so a positional call
+	// written before it keeps its meaning.
+	auto whatwg = VarcharValue(factory, "whatwg");
 	auto url_components = UrlToolsFunction(factory, "url_components", UrlComponentsScalarFun);
 	url_components.SetResolveTypesCallback(ResolveUrlComponentsType)
 	    .SetBindCallback(BindUrlComponents)
@@ -1260,6 +1618,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	    .AddParameter("url", varchar)
 	    .AddParameter(QUERY_VALUES_PARAMETER, varchar, VarcharValue(factory, "raw"))
 	    .AddParameter(VERBATIM_PATH_SCHEMES_PARAMETER, varchar_list, no_schemes)
+	    .AddParameter(DECODE_PARAMETER, varchar, whatwg)
 	    .SetReturnType(any);
 	extension.Register(url_components);
 
@@ -1306,23 +1665,28 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	    .SetReturnType(varchar);
 	extension.Register(query_param);
 
-	// The accessors of the tail after the host take the verbatim schemes, which the bind reads.
-	auto register_tail_accessor = [&](const char *name, ScalarFunction::ExecCallback exec,
-	                                  ScalarFunction::BindCallback bind) {
-		auto accessor = UrlToolsFunction(factory, name, exec);
-		accessor.SetBindCallback(bind).SetNullHandling(FunctionNullHandling::SPECIAL);
-		accessor.GetSignature()
-		    .AddParameter("url", varchar)
-		    .AddParameter(VERBATIM_PATH_SCHEMES_PARAMETER, varchar_list, no_schemes)
-		    .SetReturnType(varchar);
-		extension.Register(accessor);
+	// The functions that hand back one piece of URL text; those of the tail after the host also take the
+	// verbatim schemes. Their bind reads the options.
+	auto register_text_function = [&](const char *name, ScalarFunction::ExecCallback exec,
+	                                  ScalarFunction::BindCallback bind, bool takes_verbatim_path_schemes) {
+		auto function = UrlToolsFunction(factory, name, exec);
+		function.SetBindCallback(bind).SetNullHandling(FunctionNullHandling::SPECIAL);
+		auto signature = function.GetSignature();
+		signature.AddParameter("url", varchar);
+		if (takes_verbatim_path_schemes) {
+			signature.AddParameter(VERBATIM_PATH_SCHEMES_PARAMETER, varchar_list, no_schemes);
+		}
+		signature.AddParameter(DECODE_PARAMETER, varchar, whatwg).SetReturnType(varchar);
+		extension.Register(function);
 	};
-	register_tail_accessor(URL_PATH_NAME, UrlStringAccessorFun<UrlPathField, true>,
-	                       BindVerbatimPathSchemesOnly<URL_PATH_NAME>);
-	register_tail_accessor(URL_QUERY_NAME, UrlStringAccessorFun<UrlQueryField, true>,
-	                       BindVerbatimPathSchemesOnly<URL_QUERY_NAME>);
-	register_tail_accessor(URL_FRAGMENT_NAME, UrlStringAccessorFun<UrlFragmentField, true>,
-	                       BindVerbatimPathSchemesOnly<URL_FRAGMENT_NAME>);
+	register_text_function(URL_HOST_NAME, UrlStringAccessorFun<UrlHostTextField>, BindUrlText<URL_HOST_NAME>, false);
+	register_text_function(URL_PATH_NAME, UrlStringAccessorFun<UrlPathTextField>, BindUrlText<URL_PATH_NAME>, true);
+	register_text_function(URL_QUERY_NAME, UrlStringAccessorFun<UrlQueryTextField>, BindUrlText<URL_QUERY_NAME>, true);
+	register_text_function(URL_FRAGMENT_NAME, UrlStringAccessorFun<UrlFragmentTextField>,
+	                       BindUrlText<URL_FRAGMENT_NAME>, true);
+	register_text_function(URL_DOMAIN_NAME, UrlDomainScalarFun, BindUrlText<URL_DOMAIN_NAME>, false);
+	// url_origin reads its input as WHATWG does, without UrlToolsParseInput; its local state is the decode buffer.
+	register_text_function(URL_ORIGIN_NAME, UrlOriginScalarFun, BindUrlText<URL_ORIGIN_NAME>, false);
 
 	// The other accessors have no argument besides the url and no bind: their result type is fixed, and
 	// NULL input yielding NULL is exactly the default null handling.
@@ -1332,23 +1696,17 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 		accessor.GetSignature().AddParameter("url", varchar).SetReturnType(return_type);
 		extension.Register(accessor);
 	};
-	register_accessor("url_scheme", UrlStringAccessorFun<UrlSchemeField, false>, varchar);
-	register_accessor("url_host", UrlStringAccessorFun<UrlHostField, false>, varchar);
+	register_accessor("url_scheme", UrlStringAccessorFun<UrlSchemeField>, varchar);
 	register_accessor("url_port", UrlPortScalarFun, usmallint);
-	register_accessor("url_domain", UrlDomainScalarFun, varchar);
-
-	// url_origin reads its input as WHATWG does, without UrlToolsParseInput, so it keeps no local state.
-	auto url_origin = UrlToolsStatelessFunction(factory, "url_origin", UrlOriginScalarFun);
-	url_origin.GetSignature().AddParameter("url", varchar).SetReturnType(varchar);
-	extension.Register(url_origin);
 
 	// The base is a value of the row, and a NULL one is no base: the function sees NULL arguments itself, or the
 	// binder would fold a call without a base, which carries the NULL default, straight to NULL.
-	auto url_normalize = UrlToolsFunction(factory, "url_normalize", UrlNormalizeScalarFun);
-	url_normalize.SetNullHandling(FunctionNullHandling::SPECIAL);
+	auto url_normalize = UrlToolsFunction(factory, URL_NORMALIZE_NAME, UrlNormalizeScalarFun);
+	url_normalize.SetBindCallback(BindUrlText<URL_NORMALIZE_NAME>).SetNullHandling(FunctionNullHandling::SPECIAL);
 	url_normalize.GetSignature()
 	    .AddParameter("url", varchar)
 	    .AddParameter("base", varchar, Value::CreateNull(factory, varchar))
+	    .AddParameter(DECODE_PARAMETER, varchar, whatwg)
 	    .SetReturnType(varchar);
 	extension.Register(url_normalize);
 }

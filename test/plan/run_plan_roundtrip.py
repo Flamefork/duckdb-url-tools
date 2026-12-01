@@ -21,7 +21,8 @@ from tempfile import TemporaryDirectory
 # the load-bearing shape: a constant one folds away in any pipeline that optimizes before it
 # serializes, taking the function expression out of the plan with it.
 SETUP = [
-    "CREATE TABLE t AS SELECT 'a=1|a=2|b=3' AS qs, 'https://e.com/p?a=1&a=2&b=3#f' AS u, 'goal://e.com/a?b#c' AS g;",
+    "CREATE TABLE t AS SELECT 'a=1|a=2|b=3' AS qs, 'https://e.com/p?a=1&a=2&b=3#f' AS u, 'goal://e.com/a?b#c' AS g,"
+    " 'https://a.xn--e1afmkfd.xn--p1ai/%D0%BF%7e%2f?q=%7e%2f#%7e%2f' AS d;",
 ]
 
 CASES = [
@@ -57,6 +58,31 @@ CASES = [
     ("url_query positional schemes", "SELECT url_query(g, ['goal']) AS q FROM t;"),
     ("url_fragment named schemes", "SELECT url_fragment(g, verbatim_path_schemes := ['goal']) AS f FROM t;"),
     ("url_fragment positional schemes", "SELECT url_fragment(g, ['goal']) AS f FROM t;"),
+    # decode is the last parameter of each function that takes it. Its default reproduces the WHATWG text, so a
+    # re-bind that dropped it or read it on another parameter would answer 'iri' or 'full' with the undecoded text;
+    # the URL carries a punycode host and escapes every mode spells differently.
+    ("url_host positional decode", "SELECT url_host(d, 'iri') AS h FROM t;"),
+    ("url_host named decode", "SELECT url_host(d, decode := 'full') AS h FROM t;"),
+    ("url_path positional schemes and decode", "SELECT url_path(d, ['goal'], 'full') AS p FROM t;"),
+    (
+        "url_path named decode before the schemes",
+        "SELECT url_path(d, decode := 'iri', verbatim_path_schemes := ['goal']) AS p FROM t;",
+    ),
+    ("url_query named decode", "SELECT url_query(d, decode := 'full') AS q FROM t;"),
+    ("url_query positional decode", "SELECT url_query(d, ['goal'], 'iri') AS q FROM t;"),
+    ("url_fragment named decode", "SELECT url_fragment(d, decode := 'iri') AS f FROM t;"),
+    ("url_fragment positional decode", "SELECT url_fragment(d, ['goal'], 'full') AS f FROM t;"),
+    ("url_components positional decode", "SELECT url_components(d, 'raw', ['goal'], 'iri') AS c FROM t;"),
+    (
+        "url_components named decode before the axis",
+        "SELECT url_components(d, decode := 'full', query_values := 'all') AS c FROM t;",
+    ),
+    ("url_domain positional decode", "SELECT url_domain(d, 'iri') AS m FROM t;"),
+    ("url_domain named decode", "SELECT url_domain(d, decode := 'full') AS m FROM t;"),
+    ("url_normalize positional base and decode", "SELECT url_normalize('../x%7e', d, 'iri') AS n FROM t;"),
+    ("url_normalize named decode without a base", "SELECT url_normalize(d, decode := 'full') AS n FROM t;"),
+    ("url_origin positional decode", "SELECT url_origin(d, 'iri') AS o FROM t;"),
+    ("url_origin named ENUM decode", "SELECT url_origin(d, decode := 'full'::ENUM ('full')) AS o FROM t;"),
     # An argument of another type is cast to VARCHAR by DuckDB; the cast has to stay on the axis.
     (
         "named ENUM axis",

@@ -117,15 +117,16 @@ SELECT CAST(query_params_from_string('utm_source=yandex&plus=a+b', query_values 
 
 Parse a URL:
 
-- [`url_components(url[, query_values[, verbatim_path_schemes]])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
+- [`url_components(url[, query_values[, verbatim_path_schemes[, decode]]])`](#url_components) — the WHATWG components of a URL as a `STRUCT`, with the query raw or parsed into a `MAP`.
 - [`url_scheme`, `url_host`, `url_port`, `url_path`, `url_query`, `url_fragment`](#component-accessors) — one component, without the struct.
 - [`verbatim_path_schemes`](#verbatim-path-schemes) — schemes whose tail after the host is text, not a URL path.
-- [`url_domain(url)`](#url_domain) — the registrable domain (eTLD+1) of the URL's host, from a compiled-in Public Suffix List.
+- [`decode`](#decoding) — the URL text as WHATWG serializes it, as an IRI, or fully decoded.
+- [`url_domain(url[, decode])`](#url_domain) — the registrable domain (eTLD+1) of the URL's host, from a compiled-in Public Suffix List.
 
 Transform a URL:
 
-- [`url_normalize(url[, base])`](#url_normalize) — the canonical WHATWG form of a URL, or a reference resolved against a base URL.
-- [`url_origin(url)`](#url_origin) — the WHATWG origin of a URL, `scheme://host[:port]`.
+- [`url_normalize(url[, base[, decode]])`](#url_normalize) — the canonical WHATWG form of a URL, or a reference resolved against a base URL.
+- [`url_origin(url[, decode])`](#url_origin) — the WHATWG origin of a URL, `scheme://host[:port]`.
 
 Extract query parameters:
 
@@ -162,7 +163,7 @@ SELECT (url_components('https://example.com/?utm_source=duckdb', 'last')).query_
 
 ### Component accessors
 
-`url_scheme(url)`, `url_host(url)`, `url_path(url[, verbatim_path_schemes])`, `url_query(url[, verbatim_path_schemes])`, `url_fragment(url[, verbatim_path_schemes])` → `VARCHAR`, and `url_port(url)` → `USMALLINT`.
+`url_scheme(url)`, `url_host(url[, decode])`, `url_path(url[, verbatim_path_schemes[, decode]])`, `url_query(url[, verbatim_path_schemes[, decode]])`, `url_fragment(url[, verbatim_path_schemes[, decode]])` → `VARCHAR`, and `url_port(url)` → `USMALLINT`.
 
 Each accessor returns one component of a URL. It does not build the struct and does not touch the query parameters. Use these functions when you read a single field.
 
@@ -174,7 +175,7 @@ SELECT url_path('/search?q=1'), url_scheme('/search?q=1'), url_query('https://ex
 -- /search, NULL, NULL
 ```
 
-Each accessor is exactly the field of `url_components(url)` that has the same name, `NULL`s included — with a `verbatim_path_schemes` list, the field of `url_components` given the same list. `url_scheme`, `url_host`, and `url_port` are `NULL` for a relative path. Each component that the URL does not have is `NULL`. Each accessor is `NULL` for input that does not parse.
+Each accessor is exactly the field of `url_components(url)` that has the same name, `NULL`s included — with a `verbatim_path_schemes` list or a `decode` mode, the field of `url_components` given the same option. `url_scheme`, `url_host`, and `url_port` are `NULL` for a relative path. Each component that the URL does not have is `NULL`. Each accessor is `NULL` for input that does not parse.
 
 ### Verbatim path schemes
 
@@ -196,6 +197,37 @@ SELECT url_query('myapp://open?screen=cart', verbatim_path_schemes := ['goal']);
 
 Up to the host the input is read as a URL: leading spaces and control characters are skipped, and so are tabs and newlines before the host ends (`'goal:' || chr(10) || '//host/path'` has the path `/path`). The host ends at the first `/`, `?`, or `#` after `scheme://`; a host with none of them runs to the end of the input, and the spaces and control characters after it are the tail (`'goal://host   '` has the path `'   '`). Without `//` the tail is everything after `scheme:`. An empty tail is `NULL`. A URL off the list is read as a URL, so a deeplink keeps its parameters. The list is a constant of the call; a `NULL` list, a `NULL` element, and a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`, whose tail is always a URL path) are bind errors. The default is the empty list.
 
+### Decoding
+
+`decode := 'whatwg' | 'iri' | 'full'` is an optional `VARCHAR` of the functions that return URL text: `url_host`, `url_path`, `url_query`, `url_fragment`, `url_components`, `url_domain`, `url_normalize`, and `url_origin`. It is the last parameter of each of them. It selects how the text is decoded:
+
+| `decode` | host | the rest of the text |
+|---|---|---|
+| `'whatwg'` (default) | punycode | as WHATWG serializes it: percent-encoded, no loss |
+| `'iri'` | Unicode | an IRI (RFC 3987) with allowed Unicode characters decoded, `%7e` written as `~`, and other ASCII escapes kept with upper-case hex |
+| `'full'` | unicode | every escape decoded: `%2F` becomes `/`, so the text can lose its structure |
+
+```sql
+SELECT url_host(u, decode := 'iri'), url_path(u, decode := 'iri'), url_path(u, decode := 'full')
+FROM (VALUES ('https://ПРИМЕР.рф/путь/a%2fb%20c/%7e')) t(u);
+-- пример.рф, /путь/a%2Fb%20c/~, /путь/a/b c/~
+
+SELECT url_query('https://x.com/?q=a+b%26c%20d', decode := 'full');
+-- q=a+b&c d
+
+SELECT url_normalize('https://x/a%%32Fb', decode := 'iri');
+-- https://x/a%252Fb
+```
+
+- On `'iri'`, a `%` outside a valid escape becomes `%25`. An ASCII literal forbidden in its component becomes an upper-case `%XX` escape. For example, a literal `|` in a path becomes `%7C` and a `#` inside fragment text becomes `%23`.
+- On `'iri'`, escapes stay in place for invalid UTF-8 bytes (`%FF`), C1 control characters, Unicode `Bidi_Control` characters (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069), and Unicode noncharacters such as U+FDD0 (`%EF%B7%90`). A private-use character is decoded only in the query. On `'full'`, each invalid UTF-8 byte becomes one U+FFFD, so `%E2%82` becomes `��`. The escape `%00` becomes NUL.
+- `'full'` decodes the query string as URL text, not as a form: `+` stays `+`. The `query_params` map of `url_components` is the same in each mode: parameter values are always decoded with form semantics.
+- The host of a special scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`) uses WHATWG domain to Unicode on `'iri'` and `'full'`. If any label fails ToUnicode or the Unicode host cannot round-trip through the parser, the whole domain keeps its ASCII form. For example, `xn--zz.xn--9ca.com` keeps both labels in punycode. `url_domain` uses that same decision when displaying the registrable suffix. IP addresses stay as written by the parser. On `'iri'`, domain names follow the IRI reg-name grammar, including after ToUnicode. An opaque host keeps its case. For example, `url_host('myapp://Пример.рф/x', decode := 'iri')` returns `Пример.рф`.
+- A verbatim tail (`verbatim_path_schemes`) is not decoded. The host of such a URL is decoded.
+- `url_scheme`, `url_port`, `query_params`, and `query_param` do not take `decode`.
+
+`decode` is a constant of the call. An unknown mode, a `NULL`, or a column reference causes a bind-time error.
+
 ### `url_domain`
 
 `url_domain` returns the registrable domain (eTLD+1) of the URL's host — the meaning of "one site" in a `GROUP BY`.
@@ -215,7 +247,12 @@ The answer is `NULL` where no registrable domain exists:
 - a host with an empty label (`https://foo..example.com/`, `http://x.com../`) — the parser accepts such a host, but no name registers under it;
 - relative input, and input that does not parse.
 
-The host is the parser's serialization. So an internationalized domain answers in punycode (`https://кто.рф/` → `xn--j1ail.xn--p1ai`).
+The domain is looked up in the parser's serialization of the host. So by default an internationalized domain answers in punycode (`https://кто.рф/` → `xn--j1ail.xn--p1ai`); [`decode`](#decoding) changes how the domain that was found is spelled:
+
+```sql
+SELECT url_domain('https://shop.кто.рф/', decode := 'iri');
+-- кто.рф
+```
 
 The suffixes come from a [Public Suffix List](https://publicsuffix.org/list/) snapshot that is compiled into the extension. The wildcard and exception rules are included, so `a.foo.ck` → `a.foo.ck` and `x.www.ck` → `www.ck`. The extension gets nothing at run time, and a given binary always gives the same answers. A snapshot refresh is a deliberate step (see [docs/UPDATING.md](docs/UPDATING.md)).
 
@@ -242,6 +279,7 @@ SELECT url_normalize(href, page_url) FROM links;
 - A base is an absolute URL. A relative base (`/a/b`) and a base that does not parse give `NULL`.
 - An empty query or fragment is dropped with its `?` or `#` (`https://x/p?#` → `https://x/p`), as everywhere in the extension an empty component is no component. This is the one place the result differs from the WHATWG `href`.
 - Input that does not parse gives `NULL`.
+- [`decode`](#decoding) decodes each part of the result by its own rules: `url_normalize('https://xn--e1afmkfd.xn--p1ai/%D0%BF%7e', decode := 'iri')` → `https://пример.рф/п~`. On `'full'` an escaped `/`, `?` or `#` becomes a real one, so the result can stop being a URL.
 
 ### `url_origin`
 
@@ -251,6 +289,8 @@ SELECT url_normalize(href, page_url) FROM links;
 SELECT url_origin('https://Ex.com:8443/p?q'), url_origin('https://ex.com:443/p'), url_origin('blob:https://a.com/x');
 -- https://ex.com:8443, https://ex.com, https://a.com
 ```
+
+With [`decode`](#decoding) `'iri'` or `'full'` the host is in unicode: `url_origin('https://ПРИМЕР.рф:8443/p', decode := 'iri')` → `https://пример.рф:8443`.
 
 The answer is `NULL` where WHATWG gives the URL an opaque origin — a non-special scheme (`myapp://open`, `mailto:a@b`), `file:`, `data:` — and for relative input and input that does not parse. A `blob:` URL over `http:` or `https:` has the origin of the URL inside it; any other `blob:` URL has none.
 
