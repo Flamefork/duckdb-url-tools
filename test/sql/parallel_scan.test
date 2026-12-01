@@ -6,14 +6,22 @@ require url_tools
 
 # DuckDB splits a table scan into tasks by row group, so a table of one row group runs every call on
 # one thread whatever `threads` says, and the TSan job of Sanitizer.yml would watch no concurrent call
-# at all. The default row group is 122880 rows, and that many rows cost a debug build tens of minutes;
-# a database attached with 2048-row groups (one vector each; an in-memory one ignores the option)
-# gives the scan a task per thread out of 8192 rows. The shared state on that path is the PSL index
-# (url_domain) and ada's static tables; IDN hosts and multi-label, wildcard and private public
-# suffixes walk it, junk, the empty string and NULL sit between them. The i-dependent pieces keep rows
-# distinct, so an answer written to the wrong row changes the result.
+# at all. The default row group is 122880 rows, and that many rows cost a debug build tens of minutes,
+# so the table is four small row groups in an attached database (an in-memory one ignores the option):
+# a task per thread. The row group size must be a multiple of the vector size. Each group has at
+# least 128 rows to cover the input generator's full 84-row cycle (i % 14, i % 4, i % 6), so every
+# group sees every kind of input. With a small vector, smaller groups keep this test to seconds by
+# reducing the number of chunks DuckDB verifies after each function call.
+# The `test_vector_size_2` target enables vector verification through its
+# runner config. The shared state on the scan's path is the PSL index (url_domain) and ada's static
+# tables; IDN hosts and multi-label, wildcard and private public suffixes walk it, junk, the empty
+# string and NULL sit between them. The i-dependent pieces keep rows distinct, so an answer written
+# to the wrong row changes the result.
 statement ok
-ATTACH '__TEST_DIR__/parallel_scan.db' AS small_groups (ROW_GROUP_SIZE 2048);
+SET VARIABLE group_rows = greatest(128, current_setting('standard_vector_size'));
+
+statement ok
+ATTACH '__TEST_DIR__/parallel_scan.db' AS small_groups (ROW_GROUP_SIZE getvariable('group_rows'));
 
 statement ok
 CREATE TABLE small_groups.inputs AS
@@ -36,7 +44,7 @@ SELECT i,
        ][i % 14 + 1], '{i}', i::VARCHAR) AS u,
        replace(['a=1|a=2|b={i}', '?x={i}|x=|flag', '', NULL][i % 4 + 1], '{i}', i::VARCHAR) AS q,
        ['id', 'x', 'k', 'missing', '', NULL][i % 6 + 1] AS key
-FROM range(8192) t(i);
+FROM range(4 * getvariable('group_rows')) t(i);
 
 query I
 SELECT count(DISTINCT row_group_id) >= 4 FROM pragma_storage_info('small_groups.inputs') WHERE column_name = 'u';
