@@ -3,11 +3,15 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Main Extension Distribution Pipeline](https://github.com/Flamefork/duckdb-url-tools/actions/workflows/MainDistributionPipeline.yml/badge.svg)](https://github.com/Flamefork/duckdb-url-tools/actions/workflows/MainDistributionPipeline.yml)
 
-A DuckDB extension that parses URLs and query strings.
+A DuckDB extension for URL analytics on messy event logs. In event and marketing analytics, a URL and its query parameters are dimensions. You attribute events by them: UTM tags, click ids, deeplinks, the referrer, the landing page. You group events by them: the site, the page. The extension does these tasks fast on millions of rows. Each function serves a task of such analytics; the extension does not try to cover the full URL object.
 
 - **A WHATWG parser.** The extension uses [ada](https://github.com/ada-url/ada), the WHATWG-compliant URL parser that Node.js and ClickHouse use.
 - **Total over each input.** A junk value gives `NULL` or an empty map, never an error. So one bad value cannot fail a full scan.
-- **A typed toolset.** The WHATWG components as a `STRUCT`, the decoded query parameters as a `MAP`, and the registrable domain (eTLD+1) from a compiled-in Public Suffix List — see the [Function reference](#function-reference).
+- **Extraction.** The WHATWG components as a `STRUCT` or one at a time, the decoded query parameters as a `MAP` — from a URL, a bare query string, or a loose marketing string, optionally with the case variants of a key read as one key — and the registrable domain (eTLD+1) from a compiled-in Public Suffix List.
+- **String to string.** `url_normalize` gives the canonical form of a URL or resolves a link against a base URL; `url_origin` gives the origin.
+- **Decoding.** The `decode` option returns URL text as WHATWG serializes it, as a readable IRI, or fully decoded.
+
+See the [Function reference](#function-reference) and the [options at a glance](#options-at-a-glance).
 
 > [!WARNING]
 > The maintainer does not write C++ professionally and maintains the extension on a best-effort basis. Rough edges are possible. The extension is not hardened for production. Do tests in your own environment before you use the extension. Give feedback and contributions through GitHub.
@@ -62,14 +66,25 @@ con.execute("LOAD './build/release/extension/url_tools/url_tools.duckdb_extensio
 SELECT url_components('https://example.com:8443/path?utm_source=duckdb&id=1&id=2#top');
 -- {'scheme': https, 'host': example.com, 'port': 8443, 'path': /path, 'query': 'utm_source=duckdb&id=1&id=2', 'fragment': top}
 
+-- Attribution: UTM tags in any key case, also from a single-page-app fragment
+SELECT query_params('https://shop.com/#/cart?UTM_Source=push&utm_medium=app', 'last', input := 'loose', query_keys := 'lower_case');
+-- {utm_source=push, utm_medium=app}
+
+-- Attribution: one click id, and the parameters of a deeplink
+SELECT query_param('https://shop.com/p?gclid=abc&utm_source=google', 'gclid');
+-- abc
 SELECT query_params('myapp://open?screen=cart&promo=x&promo=y', 'last');
 -- {screen=cart, promo=y}
 
+-- Grouping by site: subdomains are one site, so a referrer from a subdomain is a self-referral
 SELECT url_domain('https://m.ozon.ru/p/1'), url_domain('https://shop.example.co.uk/');
 -- ozon.ru, example.co.uk
+SELECT url_domain('https://m.shop.com/a') = url_domain('https://www.shop.com/b');
+-- true
 
-SELECT query_params('https://shop.ru/#/cart?UTM_Source=push', 'last', input := 'loose', query_keys := 'lower_case');
--- {utm_source=push}
+-- Grouping by page: the canonical form of a URL, and a readable path
+SELECT url_normalize('HTTP://Shop.COM:80/a/../cat?x=1#top'), url_path('https://xn--e1afmkfd.xn--p1ai/%D0%BA%D0%B0%D1%82', decode := 'iri');
+-- http://shop.com/cat?x=1#top, /кат
 ```
 
 ## Query parameter semantics
@@ -148,6 +163,21 @@ Extract query parameters:
 
 The three functions that make parameters share the [`query_values` and `query_keys` axes and the decoding rules](#query-parameter-semantics) above.
 
+### Options at a glance
+
+Each option is a constant of the call. You give it by position or by name (`decode := 'iri'`). The extension checks it when the query is bound, so a wrong value fails the query before any row is read.
+
+| option | values | default | functions |
+|---|---|---|---|
+| [`query_values`](#query-parameter-semantics) | `'raw'`, `'first'`, `'last'`, `'all'` | each function has its own — see [the table](#query-parameter-semantics) | `url_components`, `query_params`, `query_param` |
+| [`query_keys`](#query-parameter-semantics) | `'exact'`, `'lower_case'` | `'exact'` | `url_components`, `query_params`, `query_param` |
+| [`input`](#input-format) | `'url'`, `'query'`, `'loose'` | `'url'` | `query_params`, `query_param` |
+| [`sep`](#pair-separator) | a non-empty string | `'&'` | `query_params`, `query_param` |
+| [`decode`](#decoding) | `'whatwg'`, `'iri'`, `'full'` | `'whatwg'` | `url_components`, `url_host`, `url_path`, `url_query`, `url_fragment`, `url_domain`, `url_normalize`, `url_origin` |
+| [`verbatim_path_schemes`](#verbatim-path-schemes) | a `VARCHAR[]` of schemes | `[]` | `url_components`, `url_path`, `url_query`, `url_fragment` |
+
+The `base` of `url_normalize` is not an option: it is a value of the row and can be a column.
+
 ### `url_components`
 
 `url_components` parses a URL into a `STRUCT` of its WHATWG components. An absolute URL of each scheme gives all fields. A relative path (`/path?q=1`) gives `NULL` scheme, host, and port. A component that the URL does not have, and a component that is empty, are `NULL` — the extension never returns an empty string. Input that does not parse gives `NULL`.
@@ -171,6 +201,17 @@ SELECT (url_components('https://example.com/?utm_source=duckdb', 'last')).query_
 ```
 
 `port` is `NULL` when the URL has no port and when the port is the default port of the scheme: `https://x.com:443/` → `NULL`, `https://x.com:8443/` → `8443`.
+
+There is no `url_valid` function. To test a value, use `url_components(u) IS NOT NULL`: it is true for an absolute URL of any scheme and for a path from `/`. `url_scheme(u) IS NOT NULL` is true for an absolute URL only.
+
+```sql
+SELECT u, url_components(u) IS NOT NULL AS parses, url_scheme(u) IS NOT NULL AS absolute
+FROM (VALUES ('https://shop.com/p'), ('/p?x=1'), ('../p'), ('not a url')) t(u);
+-- https://shop.com/p  true   true
+-- /p?x=1              true   false
+-- ../p                false  false
+-- not a url           false  false
+```
 
 ### Component accessors
 
