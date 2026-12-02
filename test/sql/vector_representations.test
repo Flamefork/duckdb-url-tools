@@ -59,57 +59,87 @@ FROM inputs;
 ----
 true	560
 
-# The baseline the labels pin has to say something: on this input every function answers a value on
-# some rows and NULL (or an empty map) on others. If an edit of the table above collapsed a column to
-# all-NULL, the label comparison would still pass while testing nothing.
-query I
-SELECT bool_and(answered > 0 AND answered < total)
-FROM (
-    SELECT count(*) AS total, unnest([
-        count(url_scheme(u)), count(url_host(u)), count(url_port(u)), count(url_path(u)),
-        count(url_query(u)), count(url_fragment(u)), count(url_domain(u)),
-        count(url_components(u)), count(query_param(u, key)),
-        count(*) FILTER (cardinality(query_params(u)) > 0),
-        count(*) FILTER (cardinality(query_params(u, input := 'loose')) > 0),
-        count(*) FILTER (cardinality(query_params(q, input := 'query', sep := '|')) > 0)
-    ]) AS answered
-    FROM inputs
-);
-----
-true
+statement ok
+CREATE TEMP MACRO normalization_base() AS 'https://ex.com/a/b';
 
-# The one-argument calls the modes below evaluate over dictionary values read a dictionary themselves
-# inside a CASE branch: the branch's input is sliced to the rows it selects (ExpressionExecutor::Execute
-# for BoundReferenceExpression, duckdb/src/execution/expression_executor/execute_reference.cpp), and the
-# slice of a flat column has no dictionary id. Counting the selection separately catches rows lost
-# before comparison. The LEFT JOIN keeps rows with missing flat answers visible. The last check
-# requires a sliced input because the condition can select entire chunks without producing a slice.
 statement ok
 CREATE TEMP MACRO answers(u, q) AS struct_pack(
     scheme := url_scheme(u), host := url_host(u), port := url_port(u), path := url_path(u),
     query := url_query(u), fragment := url_fragment(u), domain := url_domain(u),
+    normalized := url_normalize(u),
+    normalized_with_constant_base := url_normalize(u, normalization_base()),
+    origin := url_origin(u),
     params := query_params(u), params_last := query_params(u, 'last'),
     loose := query_params(u, input := 'loose'), loose_first := query_params(u, input := 'loose', query_values := 'first'),
     from_string := query_params(q, input := 'query'), from_string_first := query_params(q, 'first', input := 'query', sep := '|')
 );
 
 statement ok
-CREATE TABLE flat AS SELECT i, answers(u, q) AS answers FROM inputs;
+CREATE TABLE flat AS
+SELECT i, answers(u, q) AS answers,
+       url_components(u) AS components,
+       query_param(u, key) AS param,
+       url_normalize(key, u) AS normalized_with_column_base,
+       url_normalize(key, base := u, decode := 'iri') AS normalized_with_column_base_iri,
+       url_origin(u, decode := 'iri') AS origin_iri,
+       query_params(q, input := 'query', sep := '|') AS params_with_separator
+FROM inputs;
+
+# The baseline the labels pin has to say something: on this input every function answers a value on
+# some rows and NULL (or an empty map) on others. If an edit of the inputs collapsed a column to
+# all-NULL, the label comparison would still pass while testing nothing.
+query I
+SELECT bool_and(answered > 0 AND answered < total)
+FROM (
+    SELECT count(*) AS total, unnest([
+        count(answers.scheme), count(answers.host), count(answers.port), count(answers.path),
+        count(answers.query), count(answers.fragment), count(answers.domain),
+        count(components), count(param),
+        count(answers.normalized), count(answers.normalized_with_constant_base),
+        count(normalized_with_column_base), count(answers.origin),
+        count(*) FILTER (cardinality(answers.params) > 0),
+        count(*) FILTER (cardinality(answers.loose) > 0),
+        count(*) FILTER (cardinality(params_with_separator) > 0)
+    ]) AS answered
+    FROM flat
+);
+----
+true
+
+# The vector modes could agree even if the fixtures no longer exercised IRI decoding.
+query II
+SELECT count(*) FILTER (normalized_with_column_base_iri <> normalized_with_column_base) > 0,
+       count(*) FILTER (origin_iri <> answers.origin) > 0
+FROM flat;
+----
+true	true
 
 statement ok
 CREATE TEMP MACRO selected_for_case(i) AS i % 3 <> 0;
 
+# Calls with one varying argument read the dictionary themselves inside a CASE branch. The branch
+# slices each input column to the rows it selects (execute_reference.cpp), and a slice of a flat
+# column has no dictionary id for the optimization to use. The unsliced base stays constant.
+# Counting the selection separately catches rows lost before comparison. The LEFT JOIN keeps rows
+# with missing flat answers visible. The last check needs a slice where the constant base changes
+# the answer: the condition can select entire chunks, and absolute URLs need no base.
 query III
 SELECT count(*) > 0
        AND count(*) = (SELECT count(*) FROM inputs WHERE selected_for_case(i))
        AND count(*) = count(flat.i),
        count(flat.i) FILTER (sliced.branch.answers IS DISTINCT FROM flat.answers),
-       count(flat.i) FILTER (sliced.branch.sliced_input) > 0
+       count(flat.i) FILTER (
+           sliced.branch.sliced_input
+           AND sliced.branch.answers.normalized_with_constant_base IS NOT NULL
+           AND sliced.branch.answers.normalized_with_constant_base IS DISTINCT FROM sliced.branch.answers.normalized
+       ) > 0
 FROM (
     SELECT i,
            CASE WHEN selected_for_case(i) THEN struct_pack(
                answers := answers(u, q),
-               sliced_input := vector_type(u) = 'DICTIONARY_VECTOR' AND vector_type(q) = 'DICTIONARY_VECTOR'
+               sliced_input := vector_type(u) = 'DICTIONARY_VECTOR'
+                   AND vector_type(q) = 'DICTIONARY_VECTOR'
+                   AND vector_type(normalization_base()) = 'CONSTANT_VECTOR'
            ) END AS branch
     FROM inputs
 ) sliced
@@ -118,6 +148,17 @@ WHERE selected_for_case(i);
 ----
 true	0	true
 
+# Every label below matches on flat input too, so the mode is first shown to hand a function its input
+# as a dictionary: this fails if DuckDB accepts the setting and leaves the input flat
+# (ExpressionExecutor::Verify).
+statement ok
+SET debug_verify_vector='dictionary_expression';
+
+query III
+SELECT DISTINCT vector_type(u), vector_type(q), vector_type(key) FROM inputs;
+----
+DICTIONARY_VECTOR	DICTIONARY_VECTOR	DICTIONARY_VECTOR
+
 foreach mode none dictionary_expression variant_vector dictionary_operator sequence_operator nested_shuffle
 
 statement ok
@@ -125,6 +166,20 @@ SET debug_verify_vector='${mode}';
 
 query IIIIIIII nosort accessors
 SELECT i, url_scheme(u), url_host(u), url_port(u), url_path(u), url_query(u), url_fragment(u), url_domain(u)
+FROM inputs
+ORDER BY i;
+----
+
+# The base is a constant over a url column, and a column of its own: the key column holds relative
+# references, the empty string and NULL, so the reference and the base arrive in different shapes.
+query IIIIIII nosort url_normalize_origin
+SELECT i,
+       url_normalize(u),
+       url_normalize(u, normalization_base()),
+       url_normalize(key, u),
+       url_normalize(key, base := u, decode := 'iri'),
+       url_origin(u),
+       url_origin(u, decode := 'iri')
 FROM inputs
 ORDER BY i;
 ----
