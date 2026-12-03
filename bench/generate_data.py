@@ -126,6 +126,19 @@ def make_url(rnd: random.Random) -> str:
     return rnd.choice(JUNK)
 
 
+# One value far longer than the others, at another pair from row to row, and escaped with '+' so that the decoder writes
+# its text into a buffer of its own: scratch that kept each pair's buffer from row to row would grow every one of them
+# to the long value (bench/README.md, "Long value at a roaming pair").
+ROAMING_PAIRS = 32
+ROAMING_LONG_VALUE = "a+" * 128
+
+
+def make_roaming_value_url(rnd: random.Random) -> str:
+    long_at = rnd.randrange(ROAMING_PAIRS)
+    pairs = (f"k{i}={ROAMING_LONG_VALUE if i == long_at else 'v'}" for i in range(ROAMING_PAIRS))
+    return "https://example.com/p?" + "&".join(pairs)
+
+
 def make_query_string(rnd: random.Random) -> str:
     if rnd.random() < 0.05:
         return ""
@@ -153,13 +166,18 @@ def write_parquet(values: list[str], column: str, path: Path) -> None:
 
 class DatasetSpec(TypedDict):
     column: str
-    generate: Callable[[random.Random], str]
+    # None for a dataset that is supplied, not generated: its rows are production data, which the public repository
+    # cannot carry (bench/README.md, "Event URL samples").
+    generate: Callable[[random.Random], str] | None
     gate_rows: list[str]
 
 
 DATASETS: dict[DatasetName, DatasetSpec] = {
     "urls": {"column": "url", "generate": make_url, "gate_rows": GATE_URLS},
     "query_strings": {"column": "qs", "generate": make_query_string, "gate_rows": GATE_QUERY_STRINGS},
+    "event_urls": {"column": "url", "generate": None, "gate_rows": GATE_URLS},
+    "event_deeplinks": {"column": "url", "generate": None, "gate_rows": GATE_URLS},
+    "roaming_value": {"column": "url", "generate": make_roaming_value_url, "gate_rows": GATE_URLS},
 }
 
 
@@ -174,6 +192,8 @@ def generate_dataset(dataset: DatasetName, size: str) -> Path:
     path = data_path(dataset, size)
     spec = DATASETS[dataset]
     generate = spec["generate"]
+    if generate is None:
+        raise SystemExit(f"{path} is supplied, not generated: see bench/README.md, \"Event URL samples\"")
     write_parquet([generate(rnd) for _ in range(SIZES[size])], spec["column"], path)
     return path
 
@@ -192,7 +212,8 @@ def main() -> None:
     parser.add_argument("--sizes", default=",".join(DEFAULT_SIZES))
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    ensure_data(set(DATASETS), args.sizes.split(","), force=args.force)
+    generated = {dataset for dataset, spec in DATASETS.items() if spec["generate"] is not None}
+    ensure_data(generated, args.sizes.split(","), force=args.force)
 
 
 if __name__ == "__main__":

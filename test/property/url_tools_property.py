@@ -641,6 +641,38 @@ def test_url_origin_total(url: str) -> None:
     assert origin != "", "url_origin answered an empty string"
 
 
+# The schemes whose URLs have a tuple origin.
+ORIGIN_SCHEMES = ("http", "https", "ws", "wss", "ftp")
+
+
+# The origin of a URL with such a scheme is its scheme, host and port in every mode of the decode axis, the host
+# decoded as url_host decodes it. url_origin takes it apart from these accessors — mostly as a slice of the href,
+# credentials skipped — so they are its oracle in the modes WPT does not check.
+@PROPERTY_SETTINGS
+@example(url="https://u:p@xn--e1afmkfd.xn--p1ai:8443/p", example_scheme="https")
+@example(url="HTTP://@Ex.COM:80/", example_scheme="http")
+@example(url="http://[::1]:8080/", example_scheme="http")
+@given(url=st.one_of(url_inputs, escaped_inputs), example_scheme=st.none())
+def test_url_origin_is_scheme_host_port(url: str, example_scheme: str | None) -> None:
+    literal = sql_literal(url)
+    decoded = ", ".join(
+        f"{mode} := struct_pack(origin := url_origin({literal}, decode := '{mode}'), "
+        f"host := url_host({literal}, decode := '{mode}'))"
+        for mode in DECODE_MODES
+    )
+    read = read_json(f"struct_pack(scheme := url_scheme({literal}), port := url_port({literal}), {decoded})")
+    scheme = read["scheme"]
+    if example_scheme is not None:
+        assert scheme == example_scheme, f"url_scheme({literal}) is {scheme!r}, not {example_scheme!r}"
+    if scheme not in ORIGIN_SCHEMES:
+        return
+    port = "" if read["port"] is None else f":{read['port']}"
+    for mode in DECODE_MODES:
+        origin = read[mode]["origin"]
+        expected = f"{scheme}://{read[mode]['host']}{port}"
+        assert origin == expected, f"url_origin({literal}, '{mode}') is {origin!r}, not {expected!r}"
+
+
 # The parameter functions are total under every input, separator and key case — the loose and the query-string
 # inputs take text that is not even expected to be a URL — and query_params always yields a map, never NULL for a
 # non-NULL input, while query_param answers a value or NULL.
@@ -816,6 +848,7 @@ PROPERTIES = [
     test_domain_is_a_suffix_of_the_host,
     test_url_normalize_total,
     test_url_origin_total,
+    test_url_origin_is_scheme_host_port,
     test_decode_total,
     test_iri_ascii_grammar,
     test_query_params_total,

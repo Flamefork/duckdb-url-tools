@@ -60,8 +60,8 @@ When a new DuckDB stable release comes out:
    `verify` runs it at 100 examples only:
    `uv run make property_release`.
 7. Run the bench harness once (`uv run --frozen python bench/run_benchmarks.py
-   --sizes 100k --runs 1 --filter host`): its correctness gate is what proves
-   the new package and the new binary actually agree.
+   --sizes 100k --runs 1 --filter host --skip-missing-samples`). The correctness
+   gate must pass. It checks that the new package and the new binary agree.
 8. If the build breaks: the C API v2 or its wrapper changed. A red
    `NextDuckDB.yml` run usually names the change before the release. To find
    what moved, diff `duckdb/tools/cpp/duckdb_cpp.hpp` and

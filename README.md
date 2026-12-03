@@ -492,7 +492,7 @@ The property harness fuzzes the totality contract ("junk gives `NULL` or an empt
 Performance is important for this extension. The harness times `url_tools` against [netquack](https://github.com/hatamiarash7/duckdb-netquack) and stock DuckDB SQL, and gates the tree's build against the build of a commit timed in the same run. A stored baseline (`bench/results/baseline.json`) is a point in history, not a gate.
 
 ```bash
-uv run --frozen python bench/run_benchmarks.py --target main=path/to/main/url_tools.duckdb_extension
+uv run --frozen python bench/run_benchmarks.py --skip-missing-samples --target main=path/to/main/url_tools.duckdb_extension
 uv run --frozen python bench/compare_results.py      # tree's build vs the commit build in bench/results/latest.json
 ```
 

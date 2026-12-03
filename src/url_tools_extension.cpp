@@ -143,14 +143,12 @@ struct UrlToolsLocalState {
 	std::vector<UrlToolsQueryParam> query_params;
 	ankerl::unordered_dense::map<std::string_view, idx_t> query_param_index;
 	std::vector<UrlToolsQueryValue> query_values;
-	// Owns decoded MAP entries until the row is written. Appending a pair keeps the earlier string views valid.
-	std::deque<std::pair<std::string, std::string>> decoded_pairs;
-	// Sanitized and lower-cased copies of the keys/values that needed one. A deque, not a vector: the
-	// collection holds views into these strings while more are still being appended.
+	// Appending decoded, repaired or lower-cased text keeps the views already held by the MAP collector valid.
 	std::deque<std::string> copies;
 	std::string url_buffer;
 	// The decode axis's output, when it differs from the parser's text: a row's value is copied out of it before
-	// the next value is decoded. url_normalize decodes its host apart from the rest of the string.
+	// the next value is decoded. url_normalize decodes its host apart from the rest of the string, into
+	// decoded_host; url_origin decodes its host into decoded and puts the origin together around it in decoded_host.
 	std::string decoded;
 	std::string decoded_host;
 	// url_normalize's last base and its parse. A base repeats down its column — a constant, the page of a run of
@@ -338,7 +336,6 @@ void UrlToolsClearQueryParams(UrlToolsLocalState &local_state) {
 	local_state.query_params.clear();
 	local_state.query_param_index.clear();
 	local_state.query_values.clear();
-	local_state.decoded_pairs.clear();
 	local_state.copies.clear();
 }
 
@@ -547,15 +544,23 @@ private:
 	idx_t value_capacity = 0;
 };
 
+// Form decoding turns '+' into a space and decodes escapes, so a text with neither is its own decoding: it stays a view
+// into the row's text instead of a copy.
+std::string_view UrlToolsFormDecoded(UrlToolsLocalState &local_state, std::string_view text) {
+	if (text.find_first_of("+%") == std::string_view::npos) {
+		return text;
+	}
+	return local_state.copies.emplace_back(ada::unicode::form_urlencoded_decode(text));
+}
+
 // The base (a fragment's pseudo-query) is collected first. The query overrides its values key by key,
-// using the first query-side value index as the boundary. The decoded pairs outlive the write of the map row.
+// using the first query-side value index as the boundary. The decoded texts outlive the write of the map row.
 void UrlToolsWriteParamsRow(UrlToolsMapWriter &writer, idx_t row, std::string_view base, std::string_view query,
                             std::string_view separator, QueryKeysMode keys, UrlToolsLocalState &local_state) {
 	auto collect = [&](std::string_view text, idx_t override_from) {
 		UrlToolsForEachPair(text, separator, [&](std::string_view key, std::string_view value) {
-			const auto &pair = local_state.decoded_pairs.emplace_back(ada::unicode::form_urlencoded_decode(key),
-			                                                          ada::unicode::form_urlencoded_decode(value));
-			UrlToolsPutQueryParam(local_state, pair.first, pair.second, override_from, keys);
+			UrlToolsPutQueryParam(local_state, UrlToolsFormDecoded(local_state, key),
+			                      UrlToolsFormDecoded(local_state, value), override_from, keys);
 			return true;
 		});
 	};
@@ -1387,8 +1392,10 @@ std::optional<std::string_view> UrlToolsFindParam(std::string_view query, std::s
 	UrlToolsForEachPair(query, options.separator, [&](std::string_view name, std::string_view value) {
 		// The map's keys are the repaired ones, so the comparison runs against those too —
 		// otherwise a key with ill-formed bytes would be unreachable through this function.
-		auto decoded = ada::unicode::form_urlencoded_decode(name);
-		if (UrlToolsKeyMatches(UrlToolsWellFormed(local_state, decoded), key, options.keys)) {
+		auto decoded = UrlToolsFormDecoded(local_state, name);
+		const auto matches = UrlToolsKeyMatches(UrlToolsWellFormed(local_state, decoded), key, options.keys);
+		local_state.copies.clear();
+		if (matches) {
 			found = value;
 			return mode != QueryValuesMode::FIRST;
 		}
@@ -1423,7 +1430,7 @@ void QueryParamScalarFun(ScalarFunction::ExecInput &input) {
 				                           found = UrlToolsFindParam(base, key.view(), mode, options, local_state);
 			                           }
 			                           if (found && !found->empty()) {
-				                           auto decoded = ada::unicode::form_urlencoded_decode(*found);
+				                           auto decoded = UrlToolsFormDecoded(local_state, *found);
 				                           value = heap.AddStringUnsafe(UrlToolsWellFormed(local_state, decoded));
 			                           }
 		                           });
@@ -1580,9 +1587,24 @@ void UrlOriginScalarFun(ScalarFunction::ExecInput &input) {
 		    if (!parsed) {
 			    return std::nullopt;
 		    }
-		    auto origin = parsed->get_origin();
-		    if (origin == "null") {
-			    return std::nullopt;
+		    // ada's get_origin() builds the origin of a special URL other than file: as a new string,
+		    // scheme://host[:port]. When the host follows the scheme's "//" in the href, with no credentials between
+		    // them, the href starts with that very text, so the origin is a view of it. The other URLs still take
+		    // get_origin().
+		    auto href = parsed->get_href();
+		    auto protocol = parsed->get_protocol();
+		    auto parsed_host = parsed->get_host();
+		    std::string built_origin;
+		    std::string_view origin;
+		    if (parsed->is_special() && parsed->type != ada::scheme::FILE &&
+		        parsed_host.data() == href.data() + protocol.size() + 2) {
+			    origin = href.substr(0, protocol.size() + 2 + parsed_host.size());
+		    } else {
+			    built_origin = parsed->get_origin();
+			    if (built_origin == "null") {
+				    return std::nullopt;
+			    }
+			    origin = built_origin;
 		    }
 		    if (decode == DecodeMode::WHATWG) {
 			    return heap.AddStringUnsafe(origin);
@@ -1590,12 +1612,16 @@ void UrlOriginScalarFun(ScalarFunction::ExecInput &input) {
 		    // scheme://host[:port], where an IPv6 host is bracketed and carries the only other ':'.
 		    auto host_start = origin.find("://") + 3;
 		    auto host_end = origin[host_start] == '[' ? origin.find(']', host_start) + 1 : origin.find(':', host_start);
-		    auto host = std::string_view(origin).substr(host_start, host_end - host_start);
+		    auto host = origin.substr(host_start, host_end - host_start);
 		    auto decoded_host = DecodeHostText(host, true, decode, local_state.decoded);
-		    if (decoded_host.data() != host.data()) {
-			    origin.replace(host_start, host.size(), decoded_host);
+		    if (decoded_host.data() == host.data()) {
+			    return heap.AddStringUnsafe(origin);
 		    }
-		    return heap.AddStringUnsafe(origin);
+		    auto &decoded_origin = local_state.decoded_host;
+		    decoded_origin.assign(origin.substr(0, host_start));
+		    decoded_origin.append(decoded_host);
+		    decoded_origin.append(origin.substr(host_start + host.size()));
+		    return heap.AddStringUnsafe(decoded_origin);
 	    });
 }
 

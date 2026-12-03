@@ -10,6 +10,12 @@ SELECT url_origin('https://Ex.com:8443/p?q'), url_origin('https://ex.com:443/p')
 ----
 https://ex.com:8443	https://ex.com	http://[::1]:8080
 
+# Credentials are not part of the origin, with or without a decoded host.
+query II
+SELECT url_origin('https://user:pw@Ex.com:8443/p'), url_origin('https://u@xn--e1afmkfd.xn--p1ai:8443/', 'iri');
+----
+https://ex.com:8443	https://пример.рф:8443
+
 # A blob URL over http or https has the origin of the URL inside it; any other blob URL has none.
 query III
 SELECT url_origin('blob:https://a.com/x'), url_origin('blob:ftp://a.com/x'), url_origin('blob:file:///x');

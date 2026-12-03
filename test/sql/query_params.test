@@ -49,6 +49,12 @@ SELECT query_params('myapp://open?screen=cart&promo=x', 'last'),
 ----
 {screen=cart, promo=x}	{q=1, tab=products}	{a=' x', plus=a b}
 
+# An escape decodes whatever the case of its hex digits, in keys and values alike.
+query II
+SELECT query_params('https://x/?k%2b=%d0%bb%2B1&%4A=%4a', 'last'), query_param('https://x/?k=%d0%Bb', 'k');
+----
+{k+=л+1, J=J}	л
+
 # query_params and url_components' query_params field are the same map in the same mode: one
 # collector, two spellings of one question.
 query II

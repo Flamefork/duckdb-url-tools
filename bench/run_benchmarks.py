@@ -252,6 +252,11 @@ def main() -> None:
     parser.add_argument("--sizes", default=",".join(DEFAULT_SIZES))
     parser.add_argument("--threads", default=",".join(str(t) for t in DEFAULT_THREADS))
     parser.add_argument("--skip-netquack", action="store_true")
+    parser.add_argument(
+        "--skip-missing-samples",
+        action="store_true",
+        help="skip selected operations whose supplied sample is missing at any requested size",
+    )
     parser.add_argument("--output", type=Path, default=RESULTS_DIR / "latest.json")
     parser.add_argument(
         "--target",
@@ -267,7 +272,23 @@ def main() -> None:
         if size not in SIZES:
             raise SystemExit(f"unknown size {size!r}; known: {', '.join(SIZES)}")
     thread_modes = [int(t) for t in args.threads.split(",")]
-    operations = {name: spec for name, spec in OPERATIONS.items() if args.filter in name}
+    operations = {
+        name: spec for name, spec in OPERATIONS.items() if args.filter in name and not spec.get("profile_only", False)
+    }
+    if args.skip_missing_samples:
+        missing_samples = {
+            dataset
+            for dataset, spec in DATASETS.items()
+            if spec["generate"] is None and any(not data_path(dataset, size).is_file() for size in sizes)
+        }
+        skipped_operations = [name for name, spec in operations.items() if spec["input"] in missing_samples]
+        if skipped_operations:
+            for name in skipped_operations:
+                del operations[name]
+            print(
+                f"skipping operations with missing samples: {', '.join(skipped_operations)} "
+                "(bench/README.md, Event URL samples)"
+            )
     if not operations:
         raise SystemExit(f"no operations match filter {args.filter!r}")
 

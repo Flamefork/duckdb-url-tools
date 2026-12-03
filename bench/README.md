@@ -11,7 +11,7 @@ This directory serves two purposes:
 
 ```bash
 uv run make release                                  # the bench loads this build as target url_tools
-uv run --frozen python bench/run_benchmarks.py --target main=path/to/main/url_tools.duckdb_extension
+uv run --frozen python bench/run_benchmarks.py --skip-missing-samples --target main=path/to/main/url_tools.duckdb_extension
 uv run --frozen python bench/compare_results.py      # url_tools vs url_tools@main in latest.json
 ```
 
@@ -20,16 +20,17 @@ These commands run anywhere; timings worth comparing come from the stand (see
 
 `--target LABEL=PATH` (repeatable) times one more build of the extension as target
 `url_tools@LABEL`. Each build runs the selected `url_tools` operations in its own
-connection. By default, the harness selects all operations. With `--filter`, it
+connection. By default, the harness selects all timing operations. With `--filter`, it
 selects only operations whose names contain the given substring for both the
 correctness gate and timing.
 The correctness gate compares results for operations with at least two active
 targets. The harness skips the gate for single-target operations and still times
 them.
 
-`run_benchmarks.py` generates any missing parquet files in `bench/data/`, runs a
-correctness gate, and times every case. It never replaces an existing file, so after
-a change to `bench/generate_data.py` regenerate all supported sizes with
+`run_benchmarks.py` generates missing synthetic Parquet input files for the selected
+operations in `bench/data/`, runs a correctness gate, and times every case. It never
+replaces an existing file. After a change to `bench/generate_data.py`, regenerate all
+supported sizes with
 `uv run --frozen python bench/generate_data.py --sizes 10k,100k,1m --force`.
 The first run needs network access to install `netquack` from the community
 repository (`--skip-netquack` benches without it).
@@ -37,7 +38,7 @@ repository (`--skip-netquack` benches without it).
 Useful flags:
 
 ```bash
-uv run --frozen python bench/run_benchmarks.py --filter host --sizes 10k --runs 3 --threads 1
+uv run --frozen python bench/run_benchmarks.py --filter host --sizes 10k --runs 3 --threads 1 --skip-missing-samples
 ```
 
 Every case runs once per DuckDB thread count (default `--threads 1,8`) so
@@ -131,6 +132,8 @@ missing cell means that stack has no comparable form.
 | `host_full`, `query_full`, `components_full`, `normalize_full` | `url_host(url, decode := 'full')`, … | — | — |
 | `utm_loose` | `query_params(url, 'last', 'loose')` | — | `map_concat(...)` over two `regexp_extract`/`str_split` passes |
 | `params_from_string` | `query_params(qs, 'last', 'query')` | — | `map_from_entries(...)` over `str_split` |
+| `event_*`, `deeplink_*` | url_tools functions on the event URL samples, below | — | — |
+| `roaming_value_query_params` | `query_params(url, 'last')` on a long value at a roaming pair, below | — | — |
 
 The `decode` operations take one function per decoding path: the host text
 (`url_domain` and `url_origin` read it too), the component text (path, query and
@@ -188,5 +191,49 @@ curated rows where the contracts overlap exactly):
   would make `query_param` disagree about the NULL-vs-`''` difference above
   rather than about the operation.
 
+## Event URL samples
+
+The generated corpus is the shape someone wrote down; the `event_*` and
+`deeplink_*` operations run on URLs taken from production events, the shape the
+extension actually meets. The samples cannot live in this public repository:
+the `event_urls` and `event_deeplinks` datasets are supplied, not generated, as
+`bench/data/<dataset>_{100k,1m}.parquet` with one VARCHAR column `url` and
+exactly the rows of the size (the per-row figures divide by the size's row
+count). On the stand they lie in the bench data volume next to the generated
+files. By default, the harness exits with an error that names the missing file
+if a selected operation needs a sample that is absent at any requested size.
+With `--skip-missing-samples`, it lists and skips those operations at all sizes.
+It exits with an error if no operations remain. `generate_data.py --force`
+leaves supplied samples alone.
+
+- `event_urls` — web page locations and referrers of web analytics events, an
+  equal share per source field and, within it, per site. They are short (median
+  about 50 bytes) and repeat (a popular page recurs); three in ten carry a
+  query, of about three pairs, and four in ten values are longer than 15 bytes.
+- `event_deeplinks` — mobile deep links of one app, the input `query_params`
+  and `query_param` take in production. A deep link carries a dozen
+  percent-escaped pairs in a few kilobytes, so it is a dataset of its own: in one
+  mixed sample the deep links would take most of the time.
+
+The `event_*` operations take the functions whose text the extension
+transforms — decoded parameters, decode modes, the normalized serialization, the
+origin — plus `event_host` and `event_path`, which hand back the parser's text as
+it stands and so show what every function pays before its own work. The map
+operations and `event_components` time the `'last'` mode the production assets
+call; `*_query_params_all` times `'all'`.
+
 Read results relative within one run (same machine state); cross-session
 absolute numbers are not comparable.
+
+## Long value at a roaming pair
+
+Select `roaming_value_query_params` with `stand-bench allocations` to measure the
+peak of live bytes. The timing harness excludes it. Each row of the generated
+`roaming_value` dataset carries 32 pairs. One of them, at a different pair from row to row, holds a value of
+256 bytes with `+` in it, so the form decoder writes it into a buffer of its
+own. The decoder's scratch is bounded by one URL only while it gives its
+buffers back between rows: scratch that kept each pair's buffer would grow
+every one of them to the long value, and the peak would show 32 long values
+where a row has one. On the other cases the peak follows the memory DuckDB
+takes through glibc and grows with the iterations, so only this case shows the
+size of the extension's scratch.

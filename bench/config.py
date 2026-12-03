@@ -75,7 +75,7 @@ def loose_entries(source: str) -> str:
     )
 
 
-DatasetName = Literal["urls", "query_strings"]
+DatasetName = Literal["urls", "query_strings", "event_urls", "event_deeplinks", "roaming_value"]
 
 
 class OperationSpec(TypedDict):
@@ -86,6 +86,7 @@ class OperationSpec(TypedDict):
     # Gate rows for this operation beyond the shared ones: inputs that reach its own branch, on which the other
     # stacks would disagree with url_tools about a documented contract difference rather than about the task.
     extra_gate_urls: NotRequired[list[str]]
+    profile_only: NotRequired[bool]
 
 
 # Curated rows where every target's contract overlaps exactly (absolute http(s),
@@ -222,6 +223,49 @@ OPERATIONS: dict[str, OperationSpec] = {
         },
         "url_tools_before": "query_params_loose(url, 'last')",
         "extra_gate_urls": LOOSE_ONLY_GATE_URLS,
+    },
+    # The functions whose text the extension transforms, and two that hand back the parser's text as it stands, on
+    # web page URLs and referrers taken from production events (bench/README.md, "Event URL samples"). The map
+    # operations and url_components time the 'last' mode the production assets call.
+    **{
+        f"event_{name}": OperationSpec(input="event_urls", targets={"url_tools": expr})
+        for name, expr in {
+            "host": "url_host(url)",
+            "path": "url_path(url)",
+            "host_iri": "url_host(url, decode := 'iri')",
+            "components": "url_components(url, 'last')",
+            "components_iri": "url_components(url, decode := 'iri')",
+            "components_full": "url_components(url, decode := 'full')",
+            "query_params": "query_params(url, 'last')",
+            "query_params_all": "query_params(url)",
+            "query_param": "query_param(url, 'utm_source')",
+            "utm_loose": "query_params(url, 'last', 'loose')",
+            "normalize": "url_normalize(url)",
+            "normalize_iri": "url_normalize(url, decode := 'iri')",
+            "normalize_full": "url_normalize(url, decode := 'full')",
+            "origin": "url_origin(url)",
+            "origin_iri": "url_origin(url, decode := 'iri')",
+        }.items()
+    },
+    # The parameter functions on mobile deep links taken from production events, as the production assets call them.
+    **{
+        f"deeplink_{name}": OperationSpec(input="event_deeplinks", targets={"url_tools": expr})
+        for name, expr in {
+            "query_params": "query_params(url, 'last')",
+            "query_params_all": "query_params(url)",
+        }.items()
+    },
+    "deeplink_query_param": {
+        "input": "event_deeplinks",
+        "targets": {"url_tools": "query_param(url, 'label')"},
+        "extra_gate_urls": ["myapp://open/p?label=summer%20sale"],
+    },
+    # The case for the peak of live bytes, not for time: a long value at another pair from row to row
+    # (bench/README.md, "Long value at a roaming pair").
+    "roaming_value_query_params": {
+        "input": "roaming_value",
+        "targets": {"url_tools": "query_params(url, 'last')"},
+        "profile_only": True,
     },
     "params_from_string": {
         "input": "query_strings",
