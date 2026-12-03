@@ -18,18 +18,29 @@ See the [Function reference](#function-reference) and the [options at a glance](
 
 ## Installation
 
-> **Note:** This extension is not in DuckDB's extension repository. Build the extension from source and load the local extension file.
+Install the extension from the [DuckDB Community Extensions](https://duckdb.org/community_extensions/) repository:
 
-### Prerequisites
+```sql
+INSTALL url_tools FROM community;
+LOAD url_tools;
+```
+
+Community builds are signed. No special flags are necessary. The community repository has builds for `linux_amd64`, `linux_arm64`, `osx_arm64`, `windows_amd64` and DuckDB-Wasm.
+
+The extension is built against DuckDB 2.0.1 on DuckDB's C extension API v2. That API is not stable yet, so the extension file loads only into DuckDB 2.0.1.
+
+For development, or for a platform that has no community build, build the extension from source.
+
+### Build from source
+
+#### Prerequisites
 
 - [`uv`](https://docs.astral.sh/uv/) — controls the build and the Python tools.
 - A C++20 toolchain and CMake.
 - [Ninja](https://ninja-build.org/) — the build uses the Ninja generator by default. Use `GEN=make` to use Make.
 - `ccache` (optional) — makes incremental builds faster.
 
-The extension is built against DuckDB 2.0.1 on DuckDB's C extension API v2. That API is not stable yet, so the extension file loads only into DuckDB 2.0.1.
-
-### Build and load (CLI)
+#### Build and load (CLI)
 
 1. Build the release extension:
 
@@ -49,7 +60,7 @@ To use a different DuckDB 2.0.1 shell, start it with `-unsigned` and load the ex
 LOAD './build/release/extension/url_tools/url_tools.duckdb_extension';
 ```
 
-### Python
+#### Python
 
 Use the `duckdb` package of the same version (`duckdb==2.0.1`):
 
