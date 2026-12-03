@@ -9,6 +9,7 @@ __pycache__
 bench/data/
 bench/results/latest.json
 bench/results/counters.json
+bench/results/allocations.json
 bench/results/perf/
 .Rhistory
 .venv

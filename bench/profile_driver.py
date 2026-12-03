@@ -1,5 +1,7 @@
 import argparse
 import contextlib
+import ctypes
+import json
 import stat
 from collections.abc import Iterator
 from pathlib import Path
@@ -63,6 +65,42 @@ def perf_counting(control_fifo: Path, ack_fifo: Path) -> Iterator[None]:
         perf_command(control, acks, "disable")
 
 
+class AllocCounts(ctypes.Structure):
+    _fields_ = [
+        ("allocations", ctypes.c_uint64),
+        ("bytes", ctypes.c_uint64),
+        ("live_peak", ctypes.c_int64),
+        ("live_end", ctypes.c_int64),
+    ]
+
+
+# bench/alloc_counter.c, preloaded into this process. Without it the window would report zeros, so its absence is an
+# error before the case is prepared.
+def alloc_counter() -> ctypes.CDLL:
+    process = ctypes.CDLL(None)
+    try:
+        process.alloc_counter_enable.argtypes = ()
+        process.alloc_counter_enable.restype = None
+        process.alloc_counter_stop.argtypes = ()
+        process.alloc_counter_stop.restype = AllocCounts
+    except AttributeError:
+        raise RuntimeError("bench/alloc_counter.c is not loaded: run the driver with LD_PRELOAD=<its build>") from None
+    return process
+
+
+# Counts the malloc family only inside the block and writes the window's figures to `output`; `rows` is the number of
+# rows the block processes.
+@contextlib.contextmanager
+def allocation_counting(counter: ctypes.CDLL, output: Path, rows: int) -> Iterator[None]:
+    counter.alloc_counter_enable()
+    try:
+        yield
+    finally:
+        counts = counter.alloc_counter_stop()
+    figures = {name: getattr(counts, name) for name, _ in AllocCounts._fields_}
+    output.write_text(json.dumps({**figures, "rows": rows}) + "\n")
+
+
 # Prepares the case on the build as run_benchmarks.py does, then runs its timed SQL `iterations` times inside
 # `around_loop`.
 def run_case_loop(
@@ -90,7 +128,8 @@ def main() -> None:
     parser.add_argument("filter", help="the case as <operation>/<size>, the operation and size of a result row")
     parser.add_argument("iterations", type=positive_int)
     parser.add_argument("threads", type=positive_int, help="SET threads, the thread count of a result row")
-    parser.add_argument(
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument(
         "--perf-control",
         nargs=2,
         type=perf_fifo,
@@ -98,12 +137,25 @@ def main() -> None:
         help="Fifos of `perf stat` or `perf record` with `--delay=-1 --control fifo:CTL,ACK`: count or record events "
         "only on the timed loop, without startup, case preparation and warm-up",
     )
+    window.add_argument(
+        "--count-allocations",
+        type=Path,
+        metavar="OUTPUT",
+        help="Count the malloc family only on the timed loop through bench/alloc_counter.c, which must be in "
+        "LD_PRELOAD, and write the loop's allocations, their usable bytes, the peak and end growth of live bytes and "
+        "the rows the loop processed to OUTPUT as JSON",
+    )
     args = parser.parse_args()
 
-    around_loop = perf_counting(*args.perf_control) if args.perf_control is not None else contextlib.nullcontext()
     try:
         operation, size = resolve_case(args.filter)
-    except ValueError as error:
+        if args.perf_control is not None:
+            around_loop = perf_counting(*args.perf_control)
+        elif args.count_allocations is not None:
+            around_loop = allocation_counting(alloc_counter(), args.count_allocations, SIZES[size] * args.iterations)
+        else:
+            around_loop = contextlib.nullcontext()
+    except (ValueError, RuntimeError) as error:
         parser.exit(2, f"Error: {error}\n")
     run_case_loop(args.extension_path, operation, size, args.iterations, args.threads, around_loop)
 

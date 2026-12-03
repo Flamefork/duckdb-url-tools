@@ -78,7 +78,7 @@ extension's code. A gate that can be tripped by a background VM is a coin flip,
 so parallel scaling stays informational. netquack/native rows never gate either.
 
 `bench/results/baseline.json` is committed on purpose; `latest.json`,
-`counters.json`, `perf/` and `bench/data/` are generated and git-ignored. The baseline is a point in history
+`counters.json`, `allocations.json`, `perf/` and `bench/data/` are generated and git-ignored. The baseline is a point in history
 and the reference for the ratios to stock SQL, taken on the stand by a full
 `measure --threads 1` of the code it is committed with: code changed after it was
 taken means taking it again. It never gates, because it was timed under other
@@ -104,6 +104,14 @@ up, then runs its timed SQL in a loop. For operations that define
 skill's `counters` and `record` run it on the stand under perf for the tree's
 build and a commit's, each in its own process: events per iteration, and a flat
 per-function breakdown of them.
+
+With `--count-allocations` the driver counts the malloc family on that loop
+instead, through `bench/alloc_counter.c` preloaded with `LD_PRELOAD`: the loop's
+allocations and their usable bytes, and the peak and end growth of live bytes
+over the loop's start. The skill's `allocations` call builds the library in the
+container and turns the figures into allocations and bytes per row. It sees
+glibc malloc, the extension's `operator new` included, but not the jemalloc
+DuckDB keeps its vectors and string heaps in.
 
 ## Operation set
 
